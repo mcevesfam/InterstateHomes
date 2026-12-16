@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
@@ -37,6 +37,8 @@ interface QuoteItem {
   id: string;
   homeId?: string;
   homeCode: string;
+  planName?: string;
+  subdivisionName?: string;
   subCompanyId?: string;
   subName: string;
   costCode: string;
@@ -163,6 +165,51 @@ function makeOptionId(): string {
   return `opt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function normalizeOptionAmountCents(kind: QuoteOptionItem['kind'], cents: number): number {
+  if (kind === 'deduct') return -Math.abs(cents);
+  if (kind === 'upgrade') return Math.abs(cents);
+  return cents;
+}
+
+function AttachmentUploadButton({
+  compact,
+  isUploading,
+  onSelectFile,
+}: {
+  compact: boolean;
+  isUploading: boolean;
+  onSelectFile: (file: File | null) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        disabled={isUploading}
+        accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0] ?? null;
+          e.target.value = '';
+          onSelectFile(file);
+        }}
+      />
+      <button
+        type="button"
+        disabled={isUploading}
+        onClick={() => inputRef.current?.click()}
+        className={`${
+          compact ? 'w-full' : ''
+        } min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-60 cursor-pointer transition-colors`}
+      >
+        <Upload className="w-3.5 h-3.5" />
+        <span>{isUploading ? 'Uploading…' : 'Attach File'}</span>
+      </button>
+    </>
+  );
+}
+
 const QUOTABLE_COST_CODES = COST_CODES.filter(
   (c) => !c.isInternalOnly && c.code !== '00' && c.isEstimateable
 );
@@ -247,6 +294,9 @@ export default function QuotesPage() {
   const [attachmentRevByQuote, setAttachmentRevByQuote] = useState<Record<string, string>>({});
   const [uploadingQuoteId, setUploadingQuoteId] = useState<string | null>(null);
   const [downloadingAttId, setDownloadingAttId] = useState<string | null>(null);
+  const [expandedSupersededGroups, setExpandedSupersededGroups] = useState<Record<string, boolean>>(
+    {}
+  );
 
   // Create / Revise Quote modal state
   const [quoteModalMode, setQuoteModalMode] = useState<'create' | 'revise' | null>(null);
@@ -403,7 +453,10 @@ export default function QuotesPage() {
     for (const opt of modalForm.options) {
       const amt = parseDollarsToCents(opt.amountDollars);
       if (amt === null) return null;
-      parsedOptions.push({ amountCents: amt, selected: opt.selected });
+      parsedOptions.push({
+        amountCents: normalizeOptionAmountCents(opt.kind, amt),
+        selected: opt.selected,
+      });
     }
     return calculateNormalizedQuoteTotalCents({
       baseAmountCents: baseCents,
@@ -461,7 +514,7 @@ export default function QuotesPage() {
       optionsPayload.push({
         id: opt.id || makeOptionId(),
         label: opt.label.trim(),
-        amountCents: amt,
+        amountCents: normalizeOptionAmountCents(opt.kind, amt),
         kind: opt.kind,
         selected: opt.selected,
         ...(opt.notes.trim() ? { notes: opt.notes.trim() } : {}),
@@ -812,6 +865,7 @@ export default function QuotesPage() {
       if (status === 'accepted') return 'bg-[#DCFCE7] text-[#166534]';
       if (status === 'rejected') return 'bg-[#FEE2E2] text-[#991B1B]';
       if (status === 'sub_adjusted') return 'bg-[#FFEDD5] text-[#9A3412]';
+      if (status === 'superseded') return 'bg-[#F1F5F9] text-[#475569]';
       return 'bg-[#FEF3C7] text-[#8A5A00]';
     },
     []
@@ -836,9 +890,14 @@ export default function QuotesPage() {
       {
         key: string;
         homeCode: string;
+        planName?: string;
+        subdivisionName?: string;
         costCode: string;
         costCodeName: string;
         quotes: QuoteItem[];
+        activeQuotes: QuoteItem[];
+        supersededQuotes: QuoteItem[];
+        hasAccepted: boolean;
         lowestCents: number | null;
       }
     >();
@@ -850,13 +909,20 @@ export default function QuotesPage() {
         grp = {
           key,
           homeCode: q.homeCode,
+          planName: q.planName,
+          subdivisionName: q.subdivisionName,
           costCode: q.costCode,
           costCodeName: q.costCodeName,
           quotes: [],
+          activeQuotes: [],
+          supersededQuotes: [],
+          hasAccepted: false,
           lowestCents: null,
         };
         groups.set(key, grp);
       }
+      if (!grp.planName && q.planName) grp.planName = q.planName;
+      if (!grp.subdivisionName && q.subdivisionName) grp.subdivisionName = q.subdivisionName;
       grp.quotes.push(q);
     }
 
@@ -866,7 +932,10 @@ export default function QuotesPage() {
         const bNorm = b.normalizedTotalCents ?? b.quotedTotalCents;
         return aNorm - bNorm;
       });
-      const activeTotals = grp.quotes
+      grp.activeQuotes = grp.quotes.filter((q) => q.status !== 'superseded');
+      grp.supersededQuotes = grp.quotes.filter((q) => q.status === 'superseded');
+      grp.hasAccepted = grp.quotes.some((q) => q.status === 'accepted');
+      const activeTotals = grp.activeQuotes
         .filter((q) => q.status !== 'rejected')
         .map((q) => q.normalizedTotalCents ?? q.quotedTotalCents);
       grp.lowestCents = activeTotals.length > 0 ? Math.min(...activeTotals) : null;
@@ -972,25 +1041,11 @@ export default function QuotesPage() {
                 compact ? 'w-full' : 'w-full sm:w-24'
               } min-h-[38px] border border-[#E3E3DE] bg-white rounded px-2.5 py-1 text-xs text-[#111111]`}
             />
-            <label
-              className={`${
-                compact ? 'w-full' : ''
-              } min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white cursor-pointer transition-colors`}
-            >
-              <Upload className="w-3.5 h-3.5" />
-              <span>{isUploading ? 'Uploading…' : 'Attach File'}</span>
-              <input
-                type="file"
-                disabled={isUploading}
-                accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
-                className="sr-only"
-                onChange={(e) => {
-                  const file = e.target.files?.[0] ?? null;
-                  e.target.value = '';
-                  void handleAttachmentUpload(q, file);
-                }}
-              />
-            </label>
+            <AttachmentUploadButton
+              compact={compact}
+              isUploading={isUploading}
+              onSelectFile={(file) => void handleAttachmentUpload(q, file)}
+            />
           </div>
         ) : null}
       </div>
@@ -1005,7 +1060,7 @@ export default function QuotesPage() {
             Quotes &amp; Sub Approval
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.5 &amp; Rule 3 — Subcontractor approvals, counter-offers, and round history.
+            Subcontractor approvals, counter-offers, and round history.
           </p>
         </div>
         <div className="bg-white border border-[#E3E3DE] rounded-lg px-5 py-8 text-center space-y-4">
@@ -1048,8 +1103,7 @@ export default function QuotesPage() {
             Quotes &amp; Bid Leveling
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.5 &amp; Rule 3 — Side-by-side bid leveling, options/alternates, revisions,
-            attachments, and PO handoff.
+            Side-by-side bid leveling, options and alternates, revisions, attachments, and PO handoff.
           </p>
         </div>
 
@@ -1144,281 +1198,352 @@ export default function QuotesPage() {
         </div>
       ) : viewMode === 'leveling' ? (
         <div className="space-y-6">
-          {levelingGroups.map((group) => (
-            <section
-              key={group.key}
-              className="bg-white border border-[#E3E3DE] rounded-lg overflow-hidden"
-            >
-              <div className="px-4 sm:px-5 py-3.5 bg-[#F4F4F1]/70 border-b border-[#E3E3DE] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-display font-bold text-sm sm:text-base text-[#111111]">
-                    {group.homeCode} · {group.costCode} {group.costCodeName}
-                  </h2>
-                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white border border-[#E3E3DE] text-[#5F5F5A]">
-                    {group.quotes.length} {group.quotes.length === 1 ? 'quote' : 'quotes'}
-                  </span>
-                </div>
-                {group.lowestCents !== null ? (
-                  <div className="text-xs text-[#5F5F5A]">
-                    Lowest normalized:{' '}
-                    <span className="font-display font-bold text-[#111111] tabular-nums">
-                      {formatCurrencyExact(group.lowestCents)}
+          {levelingGroups.map((group) => {
+            const showSuperseded = Boolean(expandedSupersededGroups[group.key]);
+            const visibleGroupQuotes = showSuperseded
+              ? [...group.activeQuotes, ...group.supersededQuotes]
+              : group.activeQuotes;
+
+            return (
+              <section
+                key={group.key}
+                className="bg-white border border-[#E3E3DE] rounded-lg overflow-hidden"
+              >
+                <div className="px-4 sm:px-5 py-3.5 bg-[#F4F4F1]/70 border-b border-[#E3E3DE] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display font-bold text-sm sm:text-base text-[#111111]">
+                      {group.homeCode}
+                      {group.planName ? ` (${group.planName})` : ''} · {group.costCode}{' '}
+                      {group.costCodeName}
+                    </h2>
+                    {group.subdivisionName ? (
+                      <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-white border border-[#E3E3DE] text-[#5F5F5A]">
+                        {group.subdivisionName}
+                      </span>
+                    ) : null}
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white border border-[#E3E3DE] text-[#5F5F5A]">
+                      {group.activeQuotes.length}{' '}
+                      {group.activeQuotes.length === 1 ? 'quote' : 'quotes'}
                     </span>
                   </div>
-                ) : null}
-              </div>
+                  {group.lowestCents !== null ? (
+                    <div className="text-xs text-[#5F5F5A]">
+                      Lowest normalized:{' '}
+                      <span className="font-display font-bold text-[#111111] tabular-nums">
+                        {formatCurrencyExact(group.lowestCents)}
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
 
-              <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {group.quotes.map((q) => {
-                  const isBusy = busyQuoteId === q.id;
-                  const baseCents = q.baseAmountCents ?? q.quotedTotalCents;
-                  const taxCents = q.taxCents ?? 0;
-                  const deliveryCents = q.deliveryCents ?? 0;
-                  const allowanceCents = q.allowanceCents ?? 0;
-                  const normalizedCents = q.normalizedTotalCents ?? q.quotedTotalCents;
-                  const options = q.options ?? [];
-                  const splits = q.costCodeSplits ?? [];
-                  const isLowest =
-                    group.quotes.length > 1 &&
-                    q.status !== 'rejected' &&
-                    group.lowestCents !== null &&
-                    normalizedCents === group.lowestCents;
-                  const isExpired = Boolean(q.validUntil && q.validUntil < today);
-                  const isFinalized = q.status === 'accepted' || q.status === 'rejected';
-                  const canEditThisQuoteOptions = canToggleOptions && !isFinalized;
-                  const latestRound = q.rounds[q.rounds.length - 1];
-                  const counterProposedCents =
-                    q.status === 'sub_adjusted' && latestRound?.actorType === 'subcontractor'
-                      ? latestRound.proposedTotalCents
-                      : null;
+                {visibleGroupQuotes.length > 0 ? (
+                  <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                    {visibleGroupQuotes.map((q) => {
+                      const isBusy = busyQuoteId === q.id;
+                      const baseCents = q.baseAmountCents ?? q.quotedTotalCents;
+                      const taxCents = q.taxCents ?? 0;
+                      const deliveryCents = q.deliveryCents ?? 0;
+                      const allowanceCents = q.allowanceCents ?? 0;
+                      const normalizedCents = q.normalizedTotalCents ?? q.quotedTotalCents;
+                      const options = q.options ?? [];
+                      const splits = q.costCodeSplits ?? [];
+                      const isLowest =
+                        !group.hasAccepted &&
+                        group.activeQuotes.length > 1 &&
+                        q.status !== 'rejected' &&
+                        q.status !== 'superseded' &&
+                        group.lowestCents !== null &&
+                        normalizedCents === group.lowestCents;
+                      const showTradeAwarded =
+                        group.hasAccepted && q.status !== 'accepted' && q.status !== 'superseded';
+                      const isExpired = Boolean(q.validUntil && q.validUntil < today);
+                      const isFinalized =
+                        q.status === 'accepted' ||
+                        q.status === 'rejected' ||
+                        q.status === 'superseded';
+                      const canEditThisQuoteOptions = canToggleOptions && !isFinalized;
+                      const latestRound = q.rounds[q.rounds.length - 1];
+                      const counterProposedCents =
+                        q.status === 'sub_adjusted' && latestRound?.actorType === 'subcontractor'
+                          ? latestRound.proposedTotalCents
+                          : null;
 
-                  return (
-                    <article
-                      key={q.id}
-                      className={`border rounded-lg p-4 flex flex-col justify-between gap-4 overflow-hidden min-w-0 ${
-                        q.status === 'accepted'
-                          ? 'border-[#86EFAC] bg-[#F0FDF4]/40'
-                          : isLowest
-                            ? 'border-[#FCAE1A] bg-white'
-                            : 'border-[#E3E3DE] bg-white'
-                      }`}
-                    >
-                      <div className="space-y-3 min-w-0">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="font-display font-bold text-sm text-[#111111] break-words">
-                              {q.subName}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                              <span
-                                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${statusBadgeClass(
-                                  q.status
-                                )}`}
-                              >
-                                {q.status.replaceAll('_', ' ')}
-                              </span>
-                              {counterProposedCents !== null ? (
-                                <span className="text-[10px] font-display font-bold px-2 py-0.5 rounded-full bg-[#FFEDD5] text-[#9A3412] tabular-nums">
-                                  Counter Proposed {formatCurrencyExact(counterProposedCents)}
-                                </span>
-                              ) : null}
-                              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#111111]">
-                                {QUOTE_KIND_LABELS[q.quoteKind ?? 'base_bid']}
-                              </span>
-                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#5F5F5A]">
-                                <GitBranch className="w-3 h-3" />
-                                Rev {q.revisionNumber ?? 1}
-                                {q.parentQuoteId ? ' (linked)' : ''}
-                              </span>
-                              {isLowest ? (
-                                <span className="text-[10px] font-display font-bold px-2 py-0.5 rounded-full bg-[#FEF3C7] text-[#8A5A00]">
-                                  Lowest
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Metadata & Expiration */}
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#5F5F5A]">
-                          {q.vendorQuoteNumber ? <span>#{q.vendorQuoteNumber}</span> : null}
-                          {q.paymentTerms ? <span>· {q.paymentTerms}</span> : null}
-                          {q.validUntil ? (
-                            <span
-                              className={`px-1.5 py-0.5 rounded font-semibold ${
-                                isExpired
-                                  ? 'bg-[#FEE2E2] text-[#991B1B]'
-                                  : 'bg-[#F4F4F1] text-[#5F5F5A]'
-                              }`}
-                            >
-                              {isExpired ? `Expired ${q.validUntil}` : `Valid until ${q.validUntil}`}
-                            </span>
-                          ) : (
-                            <span>· Due {q.responseDeadline}</span>
-                          )}
-                        </div>
-
-                        {/* Pricing Breakdown */}
-                        <div className="border border-[#E3E3DE] rounded-md p-3 bg-[#F4F4F1]/30 space-y-2 text-xs">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[#5F5F5A]">Base Amount</span>
-                            <span className="font-semibold tabular-nums text-[#111111]">
-                              {formatCurrencyExact(baseCents)}
-                            </span>
-                          </div>
-
-                          {options.length > 0 ? (
-                            <div className="pt-1.5 border-t border-[#E3E3DE] space-y-1.5">
-                              <div className="text-[10px] font-display font-bold uppercase text-[#5F5F5A]">
-                                Options / Alternates
+                      return (
+                        <article
+                          key={q.id}
+                          className={`border rounded-lg p-4 flex flex-col justify-between gap-4 overflow-hidden min-w-0 ${
+                            q.status === 'accepted'
+                              ? 'border-[#86EFAC] bg-[#F0FDF4]/40'
+                              : q.status === 'superseded'
+                                ? 'border-[#E3E3DE] bg-[#F8FAFC]/70 opacity-85'
+                                : isLowest
+                                  ? 'border-[#FCAE1A] bg-white'
+                                  : 'border-[#E3E3DE] bg-white'
+                          }`}
+                        >
+                          <div className="space-y-3 min-w-0">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-display font-bold text-sm text-[#111111] break-words">
+                                  {q.subName}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  <span
+                                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${statusBadgeClass(
+                                      q.status
+                                    )}`}
+                                  >
+                                    {q.status.replaceAll('_', ' ')}
+                                  </span>
+                                  {counterProposedCents !== null ? (
+                                    <span className="text-[10px] font-display font-bold px-2 py-0.5 rounded-full bg-[#FFEDD5] text-[#9A3412] tabular-nums">
+                                      Counter Proposed {formatCurrencyExact(counterProposedCents)}
+                                    </span>
+                                  ) : null}
+                                  <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#111111]">
+                                    {QUOTE_KIND_LABELS[q.quoteKind ?? 'base_bid']}
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#5F5F5A]">
+                                    <GitBranch className="w-3 h-3" />
+                                    Rev {q.revisionNumber ?? 1}
+                                    {q.parentQuoteId ? ' (linked)' : ''}
+                                  </span>
+                                  {isLowest ? (
+                                    <span className="text-[10px] font-display font-bold px-2 py-0.5 rounded-full bg-[#FEF3C7] text-[#8A5A00]">
+                                      Lowest
+                                    </span>
+                                  ) : showTradeAwarded ? (
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#5F5F5A]">
+                                      Trade Awarded
+                                    </span>
+                                  ) : null}
+                                </div>
                               </div>
-                              {options.map((opt) => (
-                                <label
-                                  key={opt.id}
-                                  className={`flex items-start justify-between gap-2 text-xs ${
-                                    canEditThisQuoteOptions ? 'cursor-pointer' : 'cursor-default'
+                            </div>
+
+                            {/* Metadata & Expiration */}
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#5F5F5A]">
+                              {q.vendorQuoteNumber ? <span>#{q.vendorQuoteNumber}</span> : null}
+                              {q.paymentTerms ? <span>{q.paymentTerms}</span> : null}
+                              {q.validUntil ? (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-semibold ${
+                                    isExpired
+                                      ? 'bg-[#FEE2E2] text-[#991B1B]'
+                                      : 'bg-[#F4F4F1] text-[#5F5F5A]'
                                   }`}
                                 >
-                                  <span className="flex items-start gap-2 min-w-0">
-                                    <input
-                                      type="checkbox"
-                                      checked={opt.selected}
-                                      disabled={!canEditThisQuoteOptions || isBusy}
-                                      onChange={() => void handleToggleQuoteOption(q, opt.id)}
-                                      className="mt-0.5 h-4 w-4 rounded border-[#E3E3DE] text-[#111111]"
-                                    />
-                                    <span className="min-w-0">
-                                      <span className="text-[#111111] break-words">
-                                        {opt.label}
-                                      </span>
-                                      <span className="ml-1.5 text-[10px] uppercase text-[#5F5F5A]">
-                                        ({opt.kind})
-                                      </span>
-                                    </span>
-                                  </span>
-                                  <span
-                                    className={`shrink-0 font-semibold tabular-nums ${
-                                      opt.amountCents < 0 ? 'text-[#166534]' : 'text-[#111111]'
-                                    }`}
-                                  >
-                                    {opt.amountCents >= 0 ? '+' : ''}
-                                    {formatCurrencyExact(opt.amountCents)}
-                                  </span>
-                                </label>
-                              ))}
-                            </div>
-                          ) : null}
-
-                          <div className="flex items-center justify-between pt-1.5 border-t border-[#E3E3DE]">
-                            <span className="text-[#5F5F5A]">Tax + Delivery</span>
-                            <span className="tabular-nums text-[#111111]">
-                              {formatCurrencyExact(taxCents + deliveryCents)}
-                            </span>
-                          </div>
-
-                          {allowanceCents > 0 ? (
-                            <div className="flex items-center justify-between text-[11px] text-[#5F5F5A]">
-                              <span>Allowance (incl. in base)</span>
-                              <span className="tabular-nums">
-                                {formatCurrencyExact(allowanceCents)}
-                              </span>
-                            </div>
-                          ) : null}
-
-                          <div className="flex items-center justify-between pt-2 border-t border-[#111111]/15">
-                            <span className="font-display font-bold text-[#111111]">
-                              Normalized Total
-                            </span>
-                            <span className="text-base font-display font-bold tabular-nums text-[#111111]">
-                              {formatCurrencyExact(normalizedCents)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {q.exclusions ? (
-                          <div className="flex items-start gap-1.5 rounded bg-[#FEF3C7]/70 border border-[#FDE68A] px-2.5 py-2 text-[11px] text-[#8A5A00]">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span className="break-words">
-                              <strong>Exclusions:</strong> {q.exclusions}
-                            </span>
-                          </div>
-                        ) : null}
-
-                        {splits.length > 0 ? (
-                          <div className="text-[11px] text-[#5F5F5A] space-y-1">
-                            <div className="font-semibold text-[#111111]">Cost Code Splits:</div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {splits.map((s, idx) => (
-                                <span
-                                  key={`${s.costCode}-${idx}`}
-                                  className="px-2 py-0.5 rounded bg-[#F4F4F1] text-[#111111] tabular-nums"
-                                >
-                                  {s.costCode}: {formatCurrencyExact(s.amountCents)}
+                                  {isExpired
+                                    ? `Expired ${q.validUntil}`
+                                    : `Valid until ${q.validUntil}`}
                                 </span>
-                              ))}
+                              ) : (
+                                <span>Due {q.responseDeadline}</span>
+                              )}
+                            </div>
+
+                            {/* Pricing Breakdown */}
+                            <div className="border border-[#E3E3DE] rounded-md p-3 bg-[#F4F4F1]/30 space-y-2 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[#5F5F5A]">Base Amount</span>
+                                <span className="font-semibold tabular-nums text-[#111111]">
+                                  {formatCurrencyExact(baseCents)}
+                                </span>
+                              </div>
+
+                              {options.length > 0 ? (
+                                <div className="pt-1.5 border-t border-[#E3E3DE] space-y-1.5">
+                                  <div className="text-[10px] font-display font-bold uppercase text-[#5F5F5A]">
+                                    Options / Alternates
+                                  </div>
+                                  {options.map((opt) => {
+                                    const displayAmt = normalizeOptionAmountCents(
+                                      opt.kind,
+                                      opt.amountCents
+                                    );
+                                    return (
+                                      <label
+                                        key={opt.id}
+                                        className={`flex items-start justify-between gap-2 text-xs ${
+                                          canEditThisQuoteOptions
+                                            ? 'cursor-pointer'
+                                            : 'cursor-default'
+                                        }`}
+                                      >
+                                        <span className="flex items-start gap-2 min-w-0">
+                                          {q.status !== 'superseded' ? (
+                                            <input
+                                              type="checkbox"
+                                              checked={opt.selected}
+                                              disabled={!canEditThisQuoteOptions || isBusy}
+                                              onChange={() =>
+                                                void handleToggleQuoteOption(q, opt.id)
+                                              }
+                                              className="mt-0.5 h-4 w-4 rounded border-[#E3E3DE] text-[#111111]"
+                                            />
+                                          ) : null}
+                                          <span className="min-w-0">
+                                            <span className="text-[#111111] break-words">
+                                              {opt.label}
+                                            </span>
+                                            <span className="ml-1.5 text-[10px] uppercase text-[#5F5F5A]">
+                                              ({opt.kind})
+                                            </span>
+                                          </span>
+                                        </span>
+                                        <span
+                                          className={`shrink-0 font-semibold tabular-nums ${
+                                            displayAmt < 0 ? 'text-[#166534]' : 'text-[#111111]'
+                                          }`}
+                                        >
+                                          {displayAmt >= 0 ? '+' : ''}
+                                          {formatCurrencyExact(displayAmt)}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+
+                              <div className="flex items-center justify-between pt-1.5 border-t border-[#E3E3DE]">
+                                <span className="text-[#5F5F5A]">Tax + Delivery</span>
+                                <span className="tabular-nums text-[#111111]">
+                                  {formatCurrencyExact(taxCents + deliveryCents)}
+                                </span>
+                              </div>
+
+                              {allowanceCents > 0 ? (
+                                <div className="flex items-center justify-between text-[11px] text-[#5F5F5A]">
+                                  <span>Allowance (incl. in base)</span>
+                                  <span className="tabular-nums">
+                                    {formatCurrencyExact(allowanceCents)}
+                                  </span>
+                                </div>
+                              ) : null}
+
+                              <div className="flex items-center justify-between pt-2 border-t border-[#111111]/15">
+                                <span className="font-display font-bold text-[#111111]">
+                                  Normalized Total
+                                </span>
+                                <span className="text-base font-display font-bold tabular-nums text-[#111111]">
+                                  {formatCurrencyExact(normalizedCents)}
+                                </span>
+                              </div>
+                            </div>
+
+                            {q.exclusions ? (
+                              <div className="flex items-start gap-1.5 rounded bg-[#FEF3C7]/70 border border-[#FDE68A] px-2.5 py-2 text-[11px] text-[#8A5A00]">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                <span className="break-words">
+                                  <strong>Exclusions:</strong> {q.exclusions}
+                                </span>
+                              </div>
+                            ) : null}
+
+                            {splits.length > 0 ? (
+                              <div className="text-[11px] text-[#5F5F5A] space-y-1">
+                                <div className="font-semibold text-[#111111]">
+                                  Cost Code Splits:
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {splits.map((s, idx) => (
+                                    <span
+                                      key={`${s.costCode}-${idx}`}
+                                      className="px-2 py-0.5 rounded bg-[#F4F4F1] text-[#111111] tabular-nums"
+                                    >
+                                      {s.costCode}: {formatCurrencyExact(s.amountCents)}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null}
+
+                            {renderAttachmentsPanel(q, true)}
+                          </div>
+
+                          {/* Card Footer Actions */}
+                          <div className="pt-2 border-t border-[#E3E3DE] flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-[#5F5F5A]">
+                              {q.rounds.length} {q.rounds.length === 1 ? 'round' : 'rounds'}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {q.status !== 'superseded' &&
+                                (canIssueQuotes ||
+                                  (canRespondOwn && q.subCompanyId === subCompanyId)) && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => openReviseQuoteModal(q)}
+                                    className="min-h-[36px] px-2.5 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-60"
+                                  >
+                                    Revise
+                                  </button>
+                                )}
+
+                              {canDecideQuotes &&
+                              (q.status === 'sent' || q.status === 'sub_adjusted') ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDecision(q, 'reject')}
+                                    className="min-h-[36px] px-2.5 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#991B1B] hover:border-[#991B1B] disabled:opacity-60"
+                                  >
+                                    Reject
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDecision(q, 'accept')}
+                                    className="min-h-[36px] px-3 py-1 rounded bg-[#111111] text-white text-[11px] font-display font-bold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors"
+                                  >
+                                    {isBusy
+                                      ? 'Saving…'
+                                      : q.status === 'sub_adjusted'
+                                        ? 'Accept Adjustment'
+                                        : 'Accept Bid'}
+                                  </button>
+                                </>
+                              ) : null}
+
+                              {q.status === 'accepted' && canIssuePos ? (
+                                <Link
+                                  href={`/purchase-orders?fromQuoteId=${q.id}`}
+                                  className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1 rounded bg-[#FCAE1A] text-[11px] font-display font-bold text-[#111111] hover:bg-[#111111] hover:text-white transition-colors"
+                                >
+                                  Draft PO from Quote
+                                  <ArrowRight className="w-3 h-3" />
+                                </Link>
+                              ) : null}
                             </div>
                           </div>
-                        ) : null}
+                        </article>
+                      );
+                    })}
+                  </div>
+                ) : null}
 
-                        {renderAttachmentsPanel(q, true)}
-                      </div>
-
-                      {/* Card Footer Actions */}
-                      <div className="pt-2 border-t border-[#E3E3DE] flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] text-[#5F5F5A]">
-                          {q.rounds.length} {q.rounds.length === 1 ? 'round' : 'rounds'}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {(canIssueQuotes ||
-                            (canRespondOwn && q.subCompanyId === subCompanyId)) && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => openReviseQuoteModal(q)}
-                              className="min-h-[36px] px-2.5 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-60"
-                            >
-                              Revise
-                            </button>
-                          )}
-
-                          {canDecideQuotes && (q.status === 'sent' || q.status === 'sub_adjusted') ? (
-                            <>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleDecision(q, 'reject')}
-                                className="min-h-[36px] px-2.5 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#991B1B] hover:border-[#991B1B] disabled:opacity-60"
-                              >
-                                Reject
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleDecision(q, 'accept')}
-                                className="min-h-[36px] px-3 py-1 rounded bg-[#111111] text-white text-[11px] font-display font-bold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors"
-                              >
-                                {isBusy ? 'Saving…' : 'Accept'}
-                              </button>
-                            </>
-                          ) : null}
-
-                          {q.status === 'accepted' && canIssuePos ? (
-                            <Link
-                              href={`/purchase-orders?fromQuoteId=${q.id}`}
-                              className="min-h-[36px] inline-flex items-center gap-1 px-3 py-1 rounded bg-[#FCAE1A] text-[11px] font-display font-bold text-[#111111] hover:bg-[#111111] hover:text-white transition-colors"
-                            >
-                              Draft PO from Quote
-                              <ArrowRight className="w-3 h-3" />
-                            </Link>
-                          ) : null}
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-          ))}
+                {group.supersededQuotes.length > 0 ? (
+                  <div className="px-4 sm:px-5 py-3 border-t border-[#E3E3DE] bg-[#F8FAFC]/60">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedSupersededGroups((prev) => ({
+                          ...prev,
+                          [group.key]: !prev[group.key],
+                        }))
+                      }
+                      className="text-xs font-display font-semibold text-[#5F5F5A] hover:text-[#111111] underline underline-offset-2 cursor-pointer"
+                    >
+                      {showSuperseded
+                        ? `Hide superseded revisions (${group.supersededQuotes.length})`
+                        : `Show superseded revisions (${group.supersededQuotes.length})`}
+                    </button>
+                  </div>
+                ) : null}
+              </section>
+            );
+          })}
         </div>
       ) : (
         <div className="space-y-4">
@@ -1437,7 +1562,8 @@ export default function QuotesPage() {
             const options = q.options ?? [];
             const splits = q.costCodeSplits ?? [];
             const isExpired = Boolean(q.validUntil && q.validUntil < today);
-            const isFinalized = q.status === 'accepted' || q.status === 'rejected';
+            const isFinalized =
+              q.status === 'accepted' || q.status === 'rejected' || q.status === 'superseded';
             const canEditThisQuoteOptions = canToggleOptions && !isFinalized;
             const latestRound = q.rounds[q.rounds.length - 1];
             const counterProposedCents =
@@ -1512,32 +1638,41 @@ export default function QuotesPage() {
                         <div className="text-[10px] font-display font-bold uppercase text-[#5F5F5A]">
                           Options / Alternates
                         </div>
-                        {options.map((opt) => (
-                          <label
-                            key={opt.id}
-                            className={`flex items-center justify-between gap-3 ${
-                              canEditThisQuoteOptions ? 'cursor-pointer' : 'cursor-default'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={opt.selected}
-                                disabled={!canEditThisQuoteOptions || isBusy}
-                                onChange={() => void handleToggleQuoteOption(q, opt.id)}
-                                className="h-4 w-4 rounded border-[#E3E3DE]"
-                              />
-                              <span className="text-[#111111]">{opt.label}</span>
-                              <span className="text-[10px] uppercase text-[#5F5F5A]">
-                                ({opt.kind})
+                        {options.map((opt) => {
+                          const displayAmt = normalizeOptionAmountCents(opt.kind, opt.amountCents);
+                          return (
+                            <label
+                              key={opt.id}
+                              className={`flex items-center justify-between gap-3 ${
+                                canEditThisQuoteOptions ? 'cursor-pointer' : 'cursor-default'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                {q.status !== 'superseded' ? (
+                                  <input
+                                    type="checkbox"
+                                    checked={opt.selected}
+                                    disabled={!canEditThisQuoteOptions || isBusy}
+                                    onChange={() => void handleToggleQuoteOption(q, opt.id)}
+                                    className="h-4 w-4 rounded border-[#E3E3DE]"
+                                  />
+                                ) : null}
+                                <span className="text-[#111111]">{opt.label}</span>
+                                <span className="text-[10px] uppercase text-[#5F5F5A]">
+                                  ({opt.kind})
+                                </span>
                               </span>
-                            </span>
-                            <span className="font-semibold tabular-nums text-[#111111]">
-                              {opt.amountCents >= 0 ? '+' : ''}
-                              {formatCurrencyExact(opt.amountCents)}
-                            </span>
-                          </label>
-                        ))}
+                              <span
+                                className={`font-semibold tabular-nums ${
+                                  displayAmt < 0 ? 'text-[#166534]' : 'text-[#111111]'
+                                }`}
+                              >
+                                {displayAmt >= 0 ? '+' : ''}
+                                {formatCurrencyExact(displayAmt)}
+                              </span>
+                            </label>
+                          );
+                        })}
                       </div>
                     ) : null}
 
@@ -1704,16 +1839,17 @@ export default function QuotesPage() {
                 ) : null}
 
                 <div className="flex flex-col sm:flex-row sm:flex-wrap sm:justify-end gap-2.5">
-                  {(canIssueQuotes || (canRespondOwn && q.subCompanyId === subCompanyId)) && (
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => openReviseQuoteModal(q)}
-                      className="w-full sm:w-auto min-h-[44px] flex items-center justify-center px-4 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-60 transition-colors"
-                    >
-                      {canIssueQuotes ? 'Revise Quote' : 'Submit Revision'}
-                    </button>
-                  )}
+                  {q.status !== 'superseded' &&
+                    (canIssueQuotes || (canRespondOwn && q.subCompanyId === subCompanyId)) && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openReviseQuoteModal(q)}
+                        className="w-full sm:w-auto min-h-[44px] flex items-center justify-center px-4 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-60 transition-colors"
+                      >
+                        {canIssueQuotes ? 'Revise Quote' : 'Submit Revision'}
+                      </button>
+                    )}
 
                   {canSubRespond && !isCounterOpen ? (
                     <>

@@ -1,6 +1,7 @@
 [
   {
     "origin": [
+      "https://interstate-web-staging-coim7ahrfa-uw.a.run.app",
       "https://staging.interstatehomes.com",
       "http://localhost:3000"
     ],

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   COST_CODE_MAP,
@@ -10,7 +10,9 @@ import {
   costCodeTextSchema,
   createQuoteAttachmentSchema,
   createQuoteSchema,
+  hasDuplicateCostCodeSplits,
   isoDateSchema,
+  normalizeQuoteOptions,
   quoteCounterSchema,
   quoteDecisionSchema,
   reviseQuoteSchema,
@@ -31,6 +33,7 @@ import {
   quoteRounds,
   quotes,
   subCompanies,
+  subdivisions,
 } from '../db/schema/index.js';
 import { isUsingDemoStore, requirePermission, type RequestActor } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
@@ -64,6 +67,45 @@ const quoteAttachmentUploadUrlSchema = z.object({
 
 function hasInvalidCostCode(code: string): boolean {
   return code === '00' || INTERNAL_ONLY_COST_CODES.has(code);
+}
+
+function validateQuoteSplitsInput(splits: ReadonlyArray<QuoteCostCodeSplit>): {
+  status: number;
+  body: { error: string; message: string };
+} | null {
+  for (const split of splits) {
+    if (hasInvalidCostCode(split.costCode)) {
+      return {
+        status: 400,
+        body: {
+          error: 'InvalidCostCode',
+          message: `Split cost code "${split.costCode}" cannot be used on a subcontractor quote.`,
+        },
+      };
+    }
+  }
+  if (hasDuplicateCostCodeSplits(splits)) {
+    return {
+      status: 400,
+      body: {
+        error: 'DuplicateCostCodeSplit',
+        message: 'Each cost code may appear at most once in costCodeSplits.',
+      },
+    };
+  }
+  return null;
+}
+
+async function checkPgSplitCostCodesExist(splits: ReadonlyArray<QuoteCostCodeSplit>): Promise<string | null> {
+  if (splits.length === 0) return null;
+  const db = getDb();
+  const codes = splits.map((s) => s.costCode);
+  const existing = await db
+    .select({ code: costCodes.code })
+    .from(costCodes)
+    .where(inArray(costCodes.code, codes));
+  const found = new Set(existing.map((r) => r.code));
+  return codes.find((c) => !found.has(c)) ?? null;
 }
 
 function canAccessQuoteAttachments(
@@ -127,8 +169,9 @@ function resolveBaseAmountCents(input: {
 }
 
 function formatDemoQuote(q: DemoQuote) {
-  const options = q.options ?? [];
+  const options = normalizeQuoteOptions(q.options ?? []);
   const costCodeSplits = q.costCodeSplits ?? [];
+  const home = demoStore.homes.find((h) => h.id === q.homeId);
   const baseAmountCents = resolveBaseAmountCents({
     baseAmountCents: q.baseAmountCents,
     taxCents: q.taxCents,
@@ -154,6 +197,8 @@ function formatDemoQuote(q: DemoQuote) {
 
   return {
     ...q,
+    planName: home?.planName ?? null,
+    subdivisionName: home?.subdivisionName ?? null,
     quoteKind: (q.quoteKind ?? 'base_bid') as QuoteKind,
     revisionNumber: q.revisionNumber ?? 1,
     parentQuoteId: q.parentQuoteId ?? null,
@@ -177,6 +222,8 @@ function formatPgQuote(
   q: typeof quotes.$inferSelect,
   meta: {
     homeCode: string;
+    planName: string | null;
+    subdivisionName: string | null;
     subName: string;
     costCodeName: string;
     rounds: Array<{
@@ -190,7 +237,7 @@ function formatPgQuote(
     attachments: QuoteAttachmentDTO[];
   }
 ) {
-  const options = (q.optionsJson ?? []) as QuoteOptionItem[];
+  const options = normalizeQuoteOptions((q.optionsJson ?? []) as QuoteOptionItem[]);
   const costCodeSplits = (q.costCodeSplitsJson ?? []) as QuoteCostCodeSplit[];
   const baseAmountCents = resolveBaseAmountCents({
     baseAmountCents: q.baseAmountCents,
@@ -214,6 +261,8 @@ function formatPgQuote(
     id: q.id,
     homeId: q.homeId,
     homeCode: meta.homeCode,
+    planName: meta.planName,
+    subdivisionName: meta.subdivisionName,
     subCompanyId: q.subCompanyId,
     subName: meta.subName,
     costCode: q.costCode,
@@ -291,8 +340,18 @@ async function loadPostgresQuoteById(id: string) {
       .orderBy(desc(quoteAttachments.uploadedAt)),
   ]);
 
+  const [subdivision] = home
+    ? await db
+        .select({ name: subdivisions.name })
+        .from(subdivisions)
+        .where(eq(subdivisions.code, home.subdivisionCode))
+        .limit(1)
+    : [];
+
   return formatPgQuote(quote, {
     homeCode: home?.homeCode ?? quote.homeId,
+    planName: home?.planName ?? null,
+    subdivisionName: subdivision?.name ?? home?.subdivisionCode ?? null,
     subName: sub?.legalName ?? quote.subCompanyId,
     costCodeName: cc?.name ?? quote.costCode,
     rounds: rounds.map((r) => ({
@@ -342,7 +401,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       return { quotes: [] };
     }
 
-    const [quoteRows, roundRows, attRows, homeRows, subRows, codeRows] = await Promise.all([
+    const [quoteRows, roundRows, attRows, homeRows, subdivisionRows, subRows, codeRows] = await Promise.all([
       subFilterId
         ? db
             .select()
@@ -352,12 +411,21 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         : db.select().from(quotes).orderBy(desc(quotes.sentAt)),
       db.select().from(quoteRounds).orderBy(asc(quoteRounds.roundNumber)),
       db.select().from(quoteAttachments).orderBy(desc(quoteAttachments.uploadedAt)),
-      db.select({ id: homes.id, homeCode: homes.homeCode }).from(homes),
+      db
+        .select({
+          id: homes.id,
+          homeCode: homes.homeCode,
+          planName: homes.planName,
+          subdivisionCode: homes.subdivisionCode,
+        })
+        .from(homes),
+      db.select({ code: subdivisions.code, name: subdivisions.name }).from(subdivisions),
       db.select({ id: subCompanies.id, legalName: subCompanies.legalName }).from(subCompanies),
       db.select({ code: costCodes.code, name: costCodes.name }).from(costCodes),
     ]);
 
-    const homeMap = new Map(homeRows.map((h) => [h.id, h.homeCode]));
+    const homeMap = new Map(homeRows.map((h) => [h.id, h]));
+    const subdivisionMap = new Map(subdivisionRows.map((s) => [s.code, s.name]));
     const subMap = new Map(subRows.map((s) => [s.id, s.legalName]));
     const codeMap = new Map(codeRows.map((c) => [c.code, c.name]));
     const roundsByQuote = new Map<
@@ -397,15 +465,20 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
     );
 
     return {
-      quotes: visibleQuotes.map((q) =>
-        formatPgQuote(q, {
-          homeCode: homeMap.get(q.homeId) ?? q.homeId,
+      quotes: visibleQuotes.map((q) => {
+        const homeRow = homeMap.get(q.homeId);
+        return formatPgQuote(q, {
+          homeCode: homeRow?.homeCode ?? q.homeId,
+          planName: homeRow?.planName ?? null,
+          subdivisionName: homeRow
+            ? (subdivisionMap.get(homeRow.subdivisionCode) ?? homeRow.subdivisionCode)
+            : null,
           subName: subMap.get(q.subCompanyId) ?? q.subCompanyId,
           costCodeName: codeMap.get(q.costCode) ?? q.costCode,
           rounds: roundsByQuote.get(q.id) ?? [],
           attachments: attsByQuote.get(q.id) ?? [],
-        })
-      ),
+        });
+      }),
     };
   });
 
@@ -466,23 +539,26 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           message: `Cost code "${d.costCode}" cannot be sent to subcontractors as a quote.`,
         });
       }
-      for (const split of d.costCodeSplits) {
-        if (hasInvalidCostCode(split.costCode)) {
-          return reply.status(400).send({
-            error: 'InvalidCostCode',
-            message: `Split cost code "${split.costCode}" cannot be used on a subcontractor quote.`,
-          });
-        }
+      const splitErr = validateQuoteSplitsInput(d.costCodeSplits);
+      if (splitErr) {
+        return reply.status(splitErr.status).send(splitErr.body);
       }
 
+      const normalizedOptions = normalizeQuoteOptions(d.options);
       const baseAmountCents = d.baseAmountCents ?? d.quotedTotalCents ?? 0;
       const normalizedTotalCents = calculateNormalizedQuoteTotalCents({
         baseAmountCents,
         taxCents: d.taxCents,
         deliveryCents: d.deliveryCents,
         allowanceCents: d.allowanceCents,
-        options: d.options,
+        options: normalizedOptions,
       });
+      if (normalizedTotalCents < 0) {
+        return reply.status(400).send({
+          error: 'InvalidQuoteTotal',
+          message: 'Normalized quote total cannot be negative.',
+        });
+      }
       if (d.costCodeSplits.length > 0) {
         const splitSum = d.costCodeSplits.reduce((sum, s) => sum + s.amountCents, 0);
         if (splitSum !== normalizedTotalCents) {
@@ -525,7 +601,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           allowanceCents: d.allowanceCents,
           paymentTerms: d.paymentTerms ?? null,
           exclusions: d.exclusions ?? null,
-          options: d.options,
+          options: normalizedOptions,
           costCodeSplits: d.costCodeSplits,
           rounds: [
             {
@@ -560,6 +636,13 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
 
       if (!isValidUuid(d.homeId) || !isValidUuid(d.subCompanyId)) {
         return reply.status(404).send({ error: 'ReferencedEntityNotFound' });
+      }
+      const missingSplitCode = await checkPgSplitCostCodesExist(d.costCodeSplits);
+      if (missingSplitCode) {
+        return reply.status(400).send({
+          error: 'InvalidCostCode',
+          message: `Split cost code "${missingSplitCode}" does not exist.`,
+        });
       }
       const db = getDb();
       const [[home], [sub], [cc], [est]] = await Promise.all([
@@ -601,7 +684,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
             allowanceCents: d.allowanceCents,
             paymentTerms: d.paymentTerms ?? null,
             exclusions: d.exclusions ?? null,
-            optionsJson: d.options,
+            optionsJson: normalizedOptions,
             costCodeSplitsJson: d.costCodeSplits,
             snapshotJson: {
               homeCode: home.homeCode,
@@ -612,7 +695,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
               taxCents: d.taxCents,
               deliveryCents: d.deliveryCents,
               allowanceCents: d.allowanceCents,
-              options: d.options,
+              options: normalizedOptions,
               costCodeSplits: d.costCodeSplits,
               proposedQuantity: d.proposedQuantity ?? null,
               sentAt: new Date().toISOString(),
@@ -675,22 +758,25 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       }
       const d = parsed.data;
 
-      for (const split of d.costCodeSplits) {
-        if (hasInvalidCostCode(split.costCode)) {
-          return reply.status(400).send({
-            error: 'InvalidCostCode',
-            message: `Split cost code "${split.costCode}" cannot be used on a subcontractor quote.`,
-          });
-        }
+      const splitErr = validateQuoteSplitsInput(d.costCodeSplits);
+      if (splitErr) {
+        return reply.status(splitErr.status).send(splitErr.body);
       }
 
+      const normalizedOptions = normalizeQuoteOptions(d.options);
       const normalizedTotalCents = calculateNormalizedQuoteTotalCents({
         baseAmountCents: d.baseAmountCents,
         taxCents: d.taxCents,
         deliveryCents: d.deliveryCents,
         allowanceCents: d.allowanceCents,
-        options: d.options,
+        options: normalizedOptions,
       });
+      if (normalizedTotalCents < 0) {
+        return reply.status(400).send({
+          error: 'InvalidQuoteTotal',
+          message: 'Normalized quote total cannot be negative.',
+        });
+      }
       if (d.costCodeSplits.length > 0) {
         const splitSum = d.costCodeSplits.reduce((sum, s) => sum + s.amountCents, 0);
         if (splitSum !== normalizedTotalCents) {
@@ -714,6 +800,13 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           if (INTERNAL_ONLY_COST_CODES.has(parent.costCode)) {
             return reply.status(403).send({ error: 'Forbidden' });
           }
+        }
+
+        if (parent.status === 'superseded') {
+          return reply.status(409).send({
+            error: 'QuoteSuperseded',
+            message: 'Cannot revise a superseded quote revision.',
+          });
         }
 
         const parentRevisionNumber = parent.revisionNumber ?? 1;
@@ -744,7 +837,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           allowanceCents: d.allowanceCents,
           paymentTerms: d.paymentTerms ?? parent.paymentTerms ?? null,
           exclusions: d.exclusions ?? parent.exclusions ?? null,
-          options: d.options,
+          options: normalizedOptions,
           costCodeSplits: d.costCodeSplits,
           rounds: [
             {
@@ -758,7 +851,24 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           ],
         };
 
+        parent.status = 'superseded';
         demoStore.quotes.unshift(revisedQuote);
+
+        const parentAttachments = demoStore.quoteAttachments.filter((a) => a.quoteId === parent.id);
+        for (const att of parentAttachments) {
+          demoStore.quoteAttachments.unshift({
+            id: `qa-${crypto.randomUUID().slice(0, 8)}`,
+            quoteId: revisedQuote.id,
+            attachmentType: att.attachmentType,
+            fileName: att.fileName,
+            contentType: att.contentType,
+            fileSizeBytes: att.fileSizeBytes,
+            storageKey: att.storageKey,
+            revisionLabel: att.revisionLabel,
+            uploadedBy: att.uploadedBy,
+            uploadedAt: att.uploadedAt,
+          });
+        }
 
         await writeAuditLog({
           actorUserId: request.actor.userId,
@@ -781,6 +891,13 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       }
 
       if (!isValidUuid(id)) return reply.status(404).send({ error: 'QuoteNotFound' });
+      const missingSplitCode = await checkPgSplitCostCodesExist(d.costCodeSplits);
+      if (missingSplitCode) {
+        return reply.status(400).send({
+          error: 'InvalidCostCode',
+          message: `Split cost code "${missingSplitCode}" does not exist.`,
+        });
+      }
       const db = getDb();
       const [parent] = await db.select().from(quotes).where(eq(quotes.id, id)).limit(1);
       if (!parent) return reply.status(404).send({ error: 'QuoteNotFound' });
@@ -792,6 +909,13 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         if (INTERNAL_ONLY_COST_CODES.has(parent.costCode)) {
           return reply.status(403).send({ error: 'Forbidden' });
         }
+      }
+
+      if (parent.status === 'superseded') {
+        return reply.status(409).send({
+          error: 'QuoteSuperseded',
+          message: 'Cannot revise a superseded quote revision.',
+        });
       }
 
       const parentRevisionNumber = parent.revisionNumber ?? 1;
@@ -823,7 +947,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
             allowanceCents: d.allowanceCents,
             paymentTerms: d.paymentTerms ?? parent.paymentTerms ?? null,
             exclusions: d.exclusions ?? parent.exclusions ?? null,
-            optionsJson: d.options,
+            optionsJson: normalizedOptions,
             costCodeSplitsJson: d.costCodeSplits,
             snapshotJson: {
               parentQuoteId: rootParentId,
@@ -835,13 +959,18 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
               taxCents: d.taxCents,
               deliveryCents: d.deliveryCents,
               allowanceCents: d.allowanceCents,
-              options: d.options,
+              options: normalizedOptions,
               costCodeSplits: d.costCodeSplits,
               proposedQuantity: d.proposedQuantity ?? null,
               sentAt: new Date().toISOString(),
             },
           })
           .returning({ id: quotes.id });
+
+        await tx
+          .update(quotes)
+          .set({ status: 'superseded' })
+          .where(eq(quotes.id, parent.id));
 
         await tx.insert(quoteRounds).values({
           quoteId: inserted!.id,
@@ -852,6 +981,26 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           proposedQuantity: d.proposedQuantity !== undefined ? String(d.proposedQuantity) : null,
           comment,
         });
+
+        const parentAttRows = await tx
+          .select()
+          .from(quoteAttachments)
+          .where(eq(quoteAttachments.quoteId, parent.id));
+        if (parentAttRows.length > 0) {
+          await tx.insert(quoteAttachments).values(
+            parentAttRows.map((att) => ({
+              quoteId: inserted!.id,
+              attachmentType: att.attachmentType,
+              fileName: att.fileName,
+              contentType: att.contentType,
+              fileSizeBytes: att.fileSizeBytes,
+              storageKey: att.storageKey,
+              revisionLabel: att.revisionLabel,
+              uploadedBy: att.uploadedBy,
+              uploadedAt: att.uploadedAt,
+            }))
+          );
+        }
 
         return inserted!.id;
       });
@@ -899,15 +1048,13 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       const d = parsed.data;
 
       if (d.costCodeSplits) {
-        for (const split of d.costCodeSplits) {
-          if (hasInvalidCostCode(split.costCode)) {
-            return reply.status(400).send({
-              error: 'InvalidCostCode',
-              message: `Split cost code "${split.costCode}" cannot be used on a subcontractor quote.`,
-            });
-          }
+        const splitErr = validateQuoteSplitsInput(d.costCodeSplits);
+        if (splitErr) {
+          return reply.status(splitErr.status).send(splitErr.body);
         }
       }
+
+      const normalizedOptions = normalizeQuoteOptions(d.options);
 
       if (isUsingDemoStore()) {
         const quote = demoStore.quotes.find((q) => q.id === id);
@@ -921,7 +1068,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         }
 
         const prevTotal = quote.quotedTotalCents;
-        const prevOptions = quote.options ?? [];
+        const prevOptions = normalizeQuoteOptions(quote.options ?? []);
         const prevLatest = quote.rounds[quote.rounds.length - 1];
         const prevSelectedOptionsCents = prevOptions.reduce(
           (sum, o) => (o.selected ? sum + o.amountCents : sum),
@@ -946,21 +1093,29 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           taxCents: quote.taxCents ?? 0,
           deliveryCents: quote.deliveryCents ?? 0,
           allowanceCents: quote.allowanceCents ?? 0,
-          options: d.options,
+          options: normalizedOptions,
         });
+        if (newTotal < 0) {
+          return reply.status(400).send({
+            error: 'InvalidQuoteTotal',
+            message: 'Normalized quote total cannot be negative.',
+          });
+        }
 
-        if (d.costCodeSplits && d.costCodeSplits.length > 0) {
-          const splitSum = d.costCodeSplits.reduce((sum, s) => sum + s.amountCents, 0);
+        const existingSplits = quote.costCodeSplits ?? [];
+        const effectiveSplits = d.costCodeSplits !== undefined ? d.costCodeSplits : existingSplits;
+        if (effectiveSplits.length > 0) {
+          const splitSum = effectiveSplits.reduce((sum, s) => sum + s.amountCents, 0);
           if (splitSum !== newTotal) {
             return reply.status(400).send({
-              error: 'CostCodeSplitMismatch',
-              message: `Cost code splits total (${splitSum} cents) must equal normalized quote total (${newTotal} cents).`,
+              error: 'CostCodeSplitsMismatch',
+              message: 'Updated costCodeSplits matching the new normalized total are required.',
             });
           }
         }
 
         quote.baseAmountCents = baseAmountCents;
-        quote.options = d.options;
+        quote.options = normalizedOptions;
         if (d.costCodeSplits !== undefined) quote.costCodeSplits = d.costCodeSplits;
         if (d.exclusions !== undefined) quote.exclusions = d.exclusions;
         quote.quotedTotalCents = newTotal;
@@ -986,7 +1141,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           beforeValues: { quotedTotalCents: prevTotal, options: prevOptions },
           afterValues: {
             quotedTotalCents: newTotal,
-            options: d.options,
+            options: normalizedOptions,
             ...(d.comment ? { comment: d.comment } : {}),
           },
         });
@@ -995,6 +1150,15 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       }
 
       if (!isValidUuid(id)) return reply.status(404).send({ error: 'QuoteNotFound' });
+      if (d.costCodeSplits) {
+        const missingSplitCode = await checkPgSplitCostCodesExist(d.costCodeSplits);
+        if (missingSplitCode) {
+          return reply.status(400).send({
+            error: 'InvalidCostCode',
+            message: `Split cost code "${missingSplitCode}" does not exist.`,
+          });
+        }
+      }
       const db = getDb();
       const [quote] = await db.select().from(quotes).where(eq(quotes.id, id)).limit(1);
       if (!quote) return reply.status(404).send({ error: 'QuoteNotFound' });
@@ -1006,7 +1170,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         });
       }
 
-      const prevOptions = (quote.optionsJson ?? []) as QuoteOptionItem[];
+      const prevOptions = normalizeQuoteOptions((quote.optionsJson ?? []) as QuoteOptionItem[]);
       const existingRounds = await db
         .select()
         .from(quoteRounds)
@@ -1036,15 +1200,23 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         taxCents: quote.taxCents ?? 0,
         deliveryCents: quote.deliveryCents ?? 0,
         allowanceCents: quote.allowanceCents ?? 0,
-        options: d.options,
+        options: normalizedOptions,
       });
+      if (newTotal < 0) {
+        return reply.status(400).send({
+          error: 'InvalidQuoteTotal',
+          message: 'Normalized quote total cannot be negative.',
+        });
+      }
 
-      if (d.costCodeSplits && d.costCodeSplits.length > 0) {
-        const splitSum = d.costCodeSplits.reduce((sum, s) => sum + s.amountCents, 0);
+      const existingSplits = (quote.costCodeSplitsJson ?? []) as QuoteCostCodeSplit[];
+      const effectiveSplits = d.costCodeSplits !== undefined ? d.costCodeSplits : existingSplits;
+      if (effectiveSplits.length > 0) {
+        const splitSum = effectiveSplits.reduce((sum, s) => sum + s.amountCents, 0);
         if (splitSum !== newTotal) {
           return reply.status(400).send({
-            error: 'CostCodeSplitMismatch',
-            message: `Cost code splits total (${splitSum} cents) must equal normalized quote total (${newTotal} cents).`,
+            error: 'CostCodeSplitsMismatch',
+            message: 'Updated costCodeSplits matching the new normalized total are required.',
           });
         }
       }
@@ -1054,7 +1226,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           .update(quotes)
           .set({
             baseAmountCents,
-            optionsJson: d.options,
+            optionsJson: normalizedOptions,
             ...(d.costCodeSplits !== undefined ? { costCodeSplitsJson: d.costCodeSplits } : {}),
             ...(d.exclusions !== undefined ? { exclusions: d.exclusions } : {}),
             quotedTotalCents: newTotal,
@@ -1084,7 +1256,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         beforeValues: { quotedTotalCents: quote.quotedTotalCents, options: prevOptions },
         afterValues: {
           quotedTotalCents: newTotal,
-          options: d.options,
+          options: normalizedOptions,
           ...(d.comment ? { comment: d.comment } : {}),
         },
       });
@@ -1396,6 +1568,22 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         return reply.status(403).send({ error: 'Forbidden', message: 'Subcontractor company link required.' });
       }
 
+      const d = parsed.data;
+      if (d.costCodeSplits) {
+        const splitErr = validateQuoteSplitsInput(d.costCodeSplits);
+        if (splitErr) {
+          return reply.status(splitErr.status).send(splitErr.body);
+        }
+      }
+
+      const normalizedTotalCents = d.proposedTotalCents;
+      if (normalizedTotalCents < 0) {
+        return reply.status(400).send({
+          error: 'InvalidQuoteTotal',
+          message: 'Normalized quote total cannot be negative.',
+        });
+      }
+
       if (isUsingDemoStore()) {
         const quote = demoStore.quotes.find((q) => q.id === id);
         if (!quote) return reply.status(404).send({ error: 'QuoteNotFound' });
@@ -1410,14 +1598,27 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           });
         }
 
+        const existingSplits = quote.costCodeSplits ?? [];
+        const effectiveSplits = d.costCodeSplits !== undefined ? d.costCodeSplits : existingSplits;
+        if (effectiveSplits.length > 0) {
+          const splitSum = effectiveSplits.reduce((sum, s) => sum + s.amountCents, 0);
+          if (splitSum !== normalizedTotalCents) {
+            return reply.status(400).send({
+              error: 'CostCodeSplitsMismatch',
+              message: 'Updated costCodeSplits matching the new normalized total are required.',
+            });
+          }
+        }
+
         const prevTotal = quote.quotedTotalCents;
         quote.status = 'sub_adjusted';
+        if (d.costCodeSplits !== undefined) quote.costCodeSplits = d.costCodeSplits;
         quote.rounds.push({
           roundNumber: quote.rounds.length + 1,
           actorType: 'subcontractor',
-          proposedTotalCents: parsed.data.proposedTotalCents,
-          proposedQuantity: parsed.data.proposedQuantity,
-          comment: parsed.data.comment,
+          proposedTotalCents: normalizedTotalCents,
+          proposedQuantity: d.proposedQuantity,
+          comment: d.comment,
           createdAt: new Date().toISOString(),
         });
 
@@ -1431,8 +1632,8 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           ipAddress: request.ip,
           beforeValues: { quotedTotalCents: prevTotal },
           afterValues: {
-            proposedTotalCents: parsed.data.proposedTotalCents,
-            proposedQuantity: parsed.data.proposedQuantity,
+            proposedTotalCents: normalizedTotalCents,
+            proposedQuantity: d.proposedQuantity,
           },
         });
 
@@ -1440,6 +1641,15 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       }
 
       if (!isValidUuid(id)) return reply.status(404).send({ error: 'QuoteNotFound' });
+      if (d.costCodeSplits) {
+        const missingSplitCode = await checkPgSplitCostCodesExist(d.costCodeSplits);
+        if (missingSplitCode) {
+          return reply.status(400).send({
+            error: 'InvalidCostCode',
+            message: `Split cost code "${missingSplitCode}" does not exist.`,
+          });
+        }
+      }
       const db = getDb();
       const [quote] = await db.select().from(quotes).where(eq(quotes.id, id)).limit(1);
       if (!quote) return reply.status(404).send({ error: 'QuoteNotFound' });
@@ -1454,6 +1664,18 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         });
       }
 
+      const existingSplits = (quote.costCodeSplitsJson ?? []) as QuoteCostCodeSplit[];
+      const effectiveSplits = d.costCodeSplits !== undefined ? d.costCodeSplits : existingSplits;
+      if (effectiveSplits.length > 0) {
+        const splitSum = effectiveSplits.reduce((sum, s) => sum + s.amountCents, 0);
+        if (splitSum !== normalizedTotalCents) {
+          return reply.status(400).send({
+            error: 'CostCodeSplitsMismatch',
+            message: 'Updated costCodeSplits matching the new normalized total are required.',
+          });
+        }
+      }
+
       const existingRounds = await db
         .select({ roundNumber: quoteRounds.roundNumber })
         .from(quoteRounds)
@@ -1465,7 +1687,10 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       await db.transaction(async (tx) => {
         await tx
           .update(quotes)
-          .set({ status: 'sub_adjusted' })
+          .set({
+            status: 'sub_adjusted',
+            ...(d.costCodeSplits !== undefined ? { costCodeSplitsJson: d.costCodeSplits } : {}),
+          })
           .where(eq(quotes.id, quote.id));
 
         await tx.insert(quoteRounds).values({
@@ -1473,12 +1698,10 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           roundNumber: nextRoundNumber,
           actorType: 'subcontractor',
           actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-          proposedTotalCents: parsed.data.proposedTotalCents,
+          proposedTotalCents: normalizedTotalCents,
           proposedQuantity:
-            parsed.data.proposedQuantity !== undefined
-              ? String(parsed.data.proposedQuantity)
-              : null,
-          comment: parsed.data.comment,
+            d.proposedQuantity !== undefined ? String(d.proposedQuantity) : null,
+          comment: d.comment,
         });
       });
 
@@ -1492,8 +1715,8 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         ipAddress: request.ip,
         beforeValues: { quotedTotalCents: quote.quotedTotalCents },
         afterValues: {
-          proposedTotalCents: parsed.data.proposedTotalCents,
-          proposedQuantity: parsed.data.proposedQuantity,
+          proposedTotalCents: normalizedTotalCents,
+          proposedQuantity: d.proposedQuantity,
         },
       });
 
@@ -1623,6 +1846,12 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         const quote = demoStore.quotes.find((q) => q.id === id);
         if (!quote) return reply.status(404).send({ error: 'QuoteNotFound' });
 
+        if (quote.status === 'superseded') {
+          return reply.status(409).send({
+            error: 'QuoteSuperseded',
+            message: 'Superseded quote revisions cannot be accepted or rejected.',
+          });
+        }
         if (quote.status !== 'sent' && quote.status !== 'sub_adjusted') {
           return reply.status(409).send({
             error: 'InvalidQuoteState',
@@ -1632,38 +1861,65 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
 
         const prevStatus = quote.status;
         if (parsed.data.decision === 'accept') {
+          const home = demoStore.homes.find((h) => h.id === quote.homeId);
+          const est = demoStore.estimates.get(quote.homeId);
+          if (home?.stage === 'live_budget' || est?.status === 'approved') {
+            return reply.status(409).send({
+              error: 'BudgetLocked',
+              message: 'Cannot accept a quote onto an approved or live job cost budget.',
+            });
+          }
+
           const latest = quote.rounds[quote.rounds.length - 1];
-          const options = quote.options ?? [];
+          const options = normalizeQuoteOptions(quote.options ?? []);
           const taxCents = quote.taxCents ?? 0;
           const deliveryCents = quote.deliveryCents ?? 0;
           const allowanceCents = quote.allowanceCents ?? 0;
           const selectedOptionsCents = options.reduce((sum, o) => (o.selected ? sum + o.amountCents : sum), 0);
 
+          let nextBaseAmount = resolveBaseAmountCents({
+            baseAmountCents: quote.baseAmountCents,
+            taxCents,
+            deliveryCents,
+            options,
+            quotedTotalCents: quote.quotedTotalCents,
+          });
           let normalizedTotal: number;
           if (prevStatus === 'sub_adjusted' && latest?.actorType === 'subcontractor') {
             normalizedTotal = latest.proposedTotalCents;
             const nonBase = taxCents + deliveryCents + selectedOptionsCents;
             if (normalizedTotal >= nonBase) {
-              quote.baseAmountCents = normalizedTotal - nonBase;
+              nextBaseAmount = normalizedTotal - nonBase;
             }
           } else {
-            const baseAmountCents = resolveBaseAmountCents({
-              baseAmountCents: quote.baseAmountCents,
-              taxCents,
-              deliveryCents,
-              options,
-              quotedTotalCents: quote.quotedTotalCents,
-            });
-            quote.baseAmountCents = baseAmountCents;
             normalizedTotal = calculateNormalizedQuoteTotalCents({
-              baseAmountCents,
+              baseAmountCents: nextBaseAmount,
               taxCents,
               deliveryCents,
               allowanceCents,
               options,
             });
           }
+          if (normalizedTotal < 0) {
+            return reply.status(400).send({
+              error: 'InvalidQuoteTotal',
+              message: 'Normalized quote total cannot be negative.',
+            });
+          }
 
+          const splits = quote.costCodeSplits ?? [];
+          if (splits.length > 0) {
+            const splitSum = splits.reduce((sum, s) => sum + s.amountCents, 0);
+            if (splitSum !== normalizedTotal) {
+              return reply.status(400).send({
+                error: 'CostCodeSplitsMismatch',
+                message: 'Updated costCodeSplits matching the new normalized total are required.',
+              });
+            }
+          }
+
+          quote.baseAmountCents = nextBaseAmount;
+          quote.options = options;
           quote.quotedTotalCents = normalizedTotal;
           quote.status = 'accepted';
 
@@ -1671,9 +1927,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           const pricingSource = sub?.companyType === 'supplier' ? 'supplier' : 'sub';
           const poType = resolvePoType(sub?.companyType, quote.costCode);
 
-          const est = demoStore.estimates.get(quote.homeId);
           if (est) {
-            const splits = quote.costCodeSplits ?? [];
             if (splits.length > 0) {
               for (const split of splits) {
                 const line = est.lines.find((l) => l.costCode === split.costCode);
@@ -1774,6 +2028,12 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       const [quote] = await db.select().from(quotes).where(eq(quotes.id, id)).limit(1);
       if (!quote) return reply.status(404).send({ error: 'QuoteNotFound' });
 
+      if (quote.status === 'superseded') {
+        return reply.status(409).send({
+          error: 'QuoteSuperseded',
+          message: 'Superseded quote revisions cannot be accepted or rejected.',
+        });
+      }
       if (quote.status !== 'sent' && quote.status !== 'sub_adjusted') {
         return reply.status(409).send({
           error: 'InvalidQuoteState',
@@ -1781,7 +2041,7 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         });
       }
 
-      const [rounds, [sub], [cc]] = await Promise.all([
+      const [rounds, [sub], [cc], [home], [quoteEst], [latestEst]] = await Promise.all([
         db
           .select()
           .from(quoteRounds)
@@ -1789,53 +2049,95 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           .orderBy(asc(quoteRounds.roundNumber)),
         db.select().from(subCompanies).where(eq(subCompanies.id, quote.subCompanyId)).limit(1),
         db.select().from(costCodes).where(eq(costCodes.code, quote.costCode)).limit(1),
+        db.select().from(homes).where(eq(homes.id, quote.homeId)).limit(1),
+        db.select().from(estimates).where(eq(estimates.id, quote.estimateId)).limit(1),
+        db
+          .select()
+          .from(estimates)
+          .where(eq(estimates.homeId, quote.homeId))
+          .orderBy(desc(estimates.versionNumber))
+          .limit(1),
       ]);
 
       const prevStatus = quote.status;
       const latest = rounds[rounds.length - 1];
       let nextStatus = quote.status;
       let acceptedNormalizedTotal: number | null = null;
+      let acceptedOptions: QuoteOptionItem[] = [];
+      let acceptedBaseAmount = quote.baseAmountCents;
+      const splits = (quote.costCodeSplitsJson ?? []) as QuoteCostCodeSplit[];
 
-      await db.transaction(async (tx) => {
-        if (parsed.data.decision === 'accept') {
-          nextStatus = 'accepted';
-          const options = (quote.optionsJson ?? []) as QuoteOptionItem[];
-          const splits = (quote.costCodeSplitsJson ?? []) as QuoteCostCodeSplit[];
-          const taxCents = quote.taxCents ?? 0;
-          const deliveryCents = quote.deliveryCents ?? 0;
-          const allowanceCents = quote.allowanceCents ?? 0;
-          const selectedOptionsCents = options.reduce((sum, o) => (o.selected ? sum + o.amountCents : sum), 0);
+      if (parsed.data.decision === 'accept') {
+        if (
+          home?.stage === 'live_budget' ||
+          quoteEst?.status === 'approved' ||
+          latestEst?.status === 'approved'
+        ) {
+          return reply.status(409).send({
+            error: 'BudgetLocked',
+            message: 'Cannot accept a quote onto an approved or live job cost budget.',
+          });
+        }
 
-          let nextBaseAmount = resolveBaseAmountCents({
-            baseAmountCents: quote.baseAmountCents,
+        acceptedOptions = normalizeQuoteOptions((quote.optionsJson ?? []) as QuoteOptionItem[]);
+        const taxCents = quote.taxCents ?? 0;
+        const deliveryCents = quote.deliveryCents ?? 0;
+        const allowanceCents = quote.allowanceCents ?? 0;
+        const selectedOptionsCents = acceptedOptions.reduce(
+          (sum, o) => (o.selected ? sum + o.amountCents : sum),
+          0
+        );
+
+        acceptedBaseAmount = resolveBaseAmountCents({
+          baseAmountCents: quote.baseAmountCents,
+          taxCents,
+          deliveryCents,
+          options: acceptedOptions,
+          quotedTotalCents: quote.quotedTotalCents,
+        });
+        let normalizedTotal: number;
+        if (prevStatus === 'sub_adjusted' && latest?.actorType === 'subcontractor') {
+          normalizedTotal = latest.proposedTotalCents;
+          const nonBase = taxCents + deliveryCents + selectedOptionsCents;
+          if (normalizedTotal >= nonBase) {
+            acceptedBaseAmount = normalizedTotal - nonBase;
+          }
+        } else {
+          normalizedTotal = calculateNormalizedQuoteTotalCents({
+            baseAmountCents: acceptedBaseAmount,
             taxCents,
             deliveryCents,
-            options,
-            quotedTotalCents: quote.quotedTotalCents,
+            allowanceCents,
+            options: acceptedOptions,
           });
-          let normalizedTotal: number;
-          if (prevStatus === 'sub_adjusted' && latest?.actorType === 'subcontractor') {
-            normalizedTotal = latest.proposedTotalCents;
-            const nonBase = taxCents + deliveryCents + selectedOptionsCents;
-            if (normalizedTotal >= nonBase) {
-              nextBaseAmount = normalizedTotal - nonBase;
-            }
-          } else {
-            normalizedTotal = calculateNormalizedQuoteTotalCents({
-              baseAmountCents: nextBaseAmount,
-              taxCents,
-              deliveryCents,
-              allowanceCents,
-              options,
+        }
+        if (normalizedTotal < 0) {
+          return reply.status(400).send({
+            error: 'InvalidQuoteTotal',
+            message: 'Normalized quote total cannot be negative.',
+          });
+        }
+        if (splits.length > 0) {
+          const splitSum = splits.reduce((sum, s) => sum + s.amountCents, 0);
+          if (splitSum !== normalizedTotal) {
+            return reply.status(400).send({
+              error: 'CostCodeSplitsMismatch',
+              message: 'Updated costCodeSplits matching the new normalized total are required.',
             });
           }
-          acceptedNormalizedTotal = normalizedTotal;
+        }
+        acceptedNormalizedTotal = normalizedTotal;
+      }
 
+      await db.transaction(async (tx) => {
+        if (parsed.data.decision === 'accept' && acceptedNormalizedTotal !== null) {
+          nextStatus = 'accepted';
           await tx
             .update(quotes)
             .set({
-              baseAmountCents: nextBaseAmount,
-              quotedTotalCents: normalizedTotal,
+              baseAmountCents: acceptedBaseAmount,
+              optionsJson: acceptedOptions,
+              quotedTotalCents: acceptedNormalizedTotal,
               status: 'accepted',
               decidedAt: new Date(),
             })
@@ -1869,8 +2171,8 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
                 selectedSubId: quote.subCompanyId,
                 quantity: '1',
                 unit: 'LS',
-                unitPriceCents: normalizedTotal,
-                extendedCents: normalizedTotal,
+                unitPriceCents: acceptedNormalizedTotal,
+                extendedCents: acceptedNormalizedTotal,
                 pricingSource,
                 isAllowanceOrFixed: false,
               })

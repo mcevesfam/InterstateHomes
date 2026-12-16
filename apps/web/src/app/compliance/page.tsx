@@ -30,7 +30,7 @@ interface SubCompliance {
 }
 
 const DOC_TYPE_LABELS: Record<ComplianceDocType, string> = {
-  coi_gl: 'COI — General Liability',
+  coi_gl: 'COI: General Liability',
   auto_liability: 'Auto Liability COI',
   workers_comp: "Workers' Comp / Exemption",
   w9: 'IRS Form W-9',
@@ -215,8 +215,7 @@ export default function CompliancePage() {
             Compliance Dashboard &amp; Document Expiry
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.3 &amp; 8.2 — Automated 30/15/0-day expiry reminders; expired or missing docs
-            block PO creation.
+            Automated 30/15/0-day expiry reminders; expired or missing docs block PO creation.
           </p>
         </div>
         {canUpload ? (
@@ -522,8 +521,8 @@ export default function CompliancePage() {
                         className="border border-[#E3E3DE] rounded px-2.5 py-2 space-y-1.5 min-w-0"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
-                          <span className="font-mono text-[11px] font-semibold text-[#111111] break-words min-w-0">
-                            {doc.docType}
+                          <span className="text-xs font-semibold text-[#111111] break-words min-w-0">
+                            {DOC_TYPE_LABELS[doc.docType] ?? doc.docType}
                           </span>
                           <span
                             className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize shrink-0 ${

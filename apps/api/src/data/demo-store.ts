@@ -154,7 +154,7 @@ export interface DemoQuote {
   subName: string;
   costCode: string;
   costCodeName: string;
-  status: 'sent' | 'sub_adjusted' | 'accepted' | 'rejected';
+  status: 'sent' | 'sub_adjusted' | 'accepted' | 'rejected' | 'superseded' | 'expired';
   responseDeadline: string;
   quotedTotalCents: number;
   quoteKind?: QuoteKind;
@@ -856,7 +856,12 @@ export const demoStore: DemoStore = {
         id: `est-${h.id}`,
         homeId: h.id,
         versionNumber: idx === 3 ? 2 : 1,
-        status: h.stage === 'estimating' ? 'draft' : 'approved',
+        status:
+          h.stage === 'live_budget'
+            ? 'approved'
+            : h.stage === 'estimating' || h.stage === 'plan_intake'
+              ? 'draft'
+              : 'submitted',
         lines: buildInitialEstimateLinesForHome(h),
       },
     ])

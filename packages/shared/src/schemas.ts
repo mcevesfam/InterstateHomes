@@ -152,23 +152,34 @@ export type PoLineItem = z.infer<typeof poLineItemSchema>;
 export const poKindSchema = z.enum(['contract', 'selection_release', 'change_order']);
 export type PoKind = z.infer<typeof poKindSchema>;
 
-export const createPurchaseOrderSchema = z.object({
-  homeId: z.string().min(1),
-  costCode: costCodeTextSchema,
-  subId: z.string().min(1),
-  poType: z.enum(['subcontractor', 'supplier']),
-  scopeSummary: z.string().min(3).max(2000),
-  totalCents: z.number().int().nonnegative(),
-  planRevision: z.string().min(1).max(40).default('Rev 1'),
-  splitScopeOverrideReason: z.string().max(500).optional(),
-  quoteId: z.string().min(1).optional(),
-  parentPoId: z.string().min(1).optional(),
-  poKind: poKindSchema.default('contract'),
-  poTitle: z.string().max(200).optional(),
-  scheduledCompletion: isoDateSchema.optional(),
-  selections: z.array(poSelectionItemSchema).default([]),
-  lineItems: z.array(poLineItemSchema).default([]),
-});
+export const createPurchaseOrderSchema = z
+  .object({
+    homeId: z.string().min(1),
+    costCode: costCodeTextSchema,
+    subId: z.string().min(1),
+    poType: z.enum(['subcontractor', 'supplier']),
+    scopeSummary: z.string().trim().max(2000).optional().default(''),
+    totalCents: z.number().int().nonnegative(),
+    planRevision: z.string().min(1).max(40).default('Rev 1'),
+    splitScopeOverrideReason: z.string().max(500).optional(),
+    quoteId: z.string().min(1).optional(),
+    parentPoId: z.string().min(1).optional(),
+    poKind: poKindSchema.default('contract'),
+    poTitle: z.string().max(200).optional(),
+    scheduledCompletion: isoDateSchema.optional(),
+    selections: z.array(poSelectionItemSchema).default([]),
+    lineItems: z.array(poLineItemSchema).default([]),
+  })
+  .superRefine((data, ctx) => {
+    const hasSelections = data.poKind === 'selection_release' && data.selections.length > 0;
+    if (!hasSelections && data.scopeSummary.trim().length < 3) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['scopeSummary'],
+        message: 'Scope summary must be at least 3 characters.',
+      });
+    }
+  });
 
 export const quoteKindSchema = z.enum(['base_bid', 'revision', 'supplemental_extra']);
 export type QuoteKind = z.infer<typeof quoteKindSchema>;
@@ -267,6 +278,7 @@ export const createQuoteAttachmentSchema = z.object({
 export const quoteCounterSchema = z.object({
   proposedTotalCents: z.number().int().nonnegative(),
   proposedQuantity: z.number().nonnegative().optional(),
+  costCodeSplits: z.array(quoteCostCodeSplitSchema).optional(),
   comment: z.string().min(2).max(1000),
 });
 

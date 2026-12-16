@@ -206,7 +206,7 @@ export default function ClarificationsPage() {
             Clarification Log
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.10 — Filterable post-approval log for questions, scope gaps, plan conflicts, and price disputes.
+            Filterable post-approval log for questions, scope gaps, plan conflicts, and price disputes.
           </p>
         </div>
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
@@ -305,7 +305,7 @@ export default function ClarificationsPage() {
               {role === 'subcontractor' ? (
                 <span className="block text-[11px] text-[#5F5F5A]">
                   {homes.length === 0
-                    ? 'No assigned homes yet — clarifications unlock once a quote or PO is issued.'
+                    ? 'No assigned homes yet. Clarifications unlock once a quote or PO is issued.'
                     : 'Scoped to trade codes assigned to your company on this home.'}
                 </span>
               ) : null}

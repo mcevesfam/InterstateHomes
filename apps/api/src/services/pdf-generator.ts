@@ -87,6 +87,20 @@ function safeWidth(font: PDFFont, text: string, size: number): number {
   return safe ? font.widthOfTextAtSize(safe, size) : 0;
 }
 
+function truncateToWidth(text: string, font: PDFFont, size: number, maxWidth: number): string {
+  const safe = sanitizeWinAnsiSingleLine(text);
+  if (!safe || maxWidth <= 0) return '';
+  if (font.widthOfTextAtSize(safe, size) <= maxWidth) return safe;
+  const ellipsis = '...';
+  const ellipsisWidth = font.widthOfTextAtSize(ellipsis, size);
+  if (ellipsisWidth >= maxWidth) return '';
+  let end = safe.length;
+  while (end > 0 && font.widthOfTextAtSize(safe.slice(0, end), size) + ellipsisWidth > maxWidth) {
+    end -= 1;
+  }
+  return `${safe.slice(0, end).trimEnd()}${ellipsis}`;
+}
+
 function drawSafeText(
   page: PDFPage,
   text: string,
@@ -467,15 +481,20 @@ export async function generatePurchaseOrderPdf(data: PoPdfData): Promise<Uint8Ar
   ];
   if (data.parentPoNumber) secondaryParts.push(`Parent PO: ${data.parentPoNumber}`);
   if (data.quoteReference) secondaryParts.push(`Quote: ${data.quoteReference}`);
-  drawSafeText(cursor.page, secondaryParts.join('   |   '), {
+  const costCodeText = sanitizeWinAnsiSingleLine(`Cost Code: ${data.costCode} - ${data.costCodeName}`);
+  const costCodeWidth = costCodeText ? fontBold.widthOfTextAtSize(costCodeText, 8) : 0;
+  const costCodeX = rightX - 10 - costCodeWidth;
+  const maxSecondaryWidth = Math.max(0, costCodeX - 14 - col1X);
+  const secondaryText = truncateToWidth(secondaryParts.join('  |  '), fontRegular, 8, maxSecondaryWidth);
+  drawSafeText(cursor.page, secondaryText, {
     x: col1X,
     y: cursor.y - 44,
     size: 8,
     font: fontRegular,
     color: COLOR_CHARCOAL,
   });
-  drawSafeText(cursor.page, `Cost Code: ${data.costCode} - ${data.costCodeName}`, {
-    x: col4X - 35,
+  drawSafeText(cursor.page, costCodeText, {
+    x: costCodeX,
     y: cursor.y - 44,
     size: 8,
     font: fontBold,

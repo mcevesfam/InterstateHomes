@@ -367,7 +367,7 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 mb-3">
             <h2 className="text-sm font-display font-bold text-[#111111]">Homes pipeline</h2>
             <span className="text-xs text-[#5F5F5A]">
-              Plans-to-budget single-pass workflow (Section 2)
+              Plans-to-budget single-pass workflow
             </span>
           </div>
           {loading && !data ? (

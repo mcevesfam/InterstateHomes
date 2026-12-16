@@ -7,6 +7,7 @@ import {
 import { buildApp } from '../app.js';
 import { demoStore } from '../data/demo-store.js';
 import { resetDemoAuthState } from '../security/auth-plugin.js';
+import { generatePurchaseOrderPdf } from '../services/pdf-generator.js';
 import { mockBufferStore } from '../services/storage.js';
 
 const SAMPLE_PDF_BYTES = Buffer.from(
@@ -891,6 +892,381 @@ describe('Option 1 LK 25 Alignment API & Security', () => {
     expect(pmCsvRes.body.includes('"92"')).toBe(false);
     expect(pmCsvRes.body.includes('"93"')).toBe(false);
     expect(pmCsvRes.body.includes('145000.00')).toBe(false); // lotPriceCents omitted
+
+    await app.close();
+  });
+
+  it('normalizes positive deduct options negatively, guards negative totals and duplicate/mismatched splits', async () => {
+    const app = await buildApp();
+
+    // Positive amountCents on a deduct option must be stored negatively and subtracted
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 1_000_000,
+        options: [
+          {
+            id: 'opt-deduct-positive',
+            label: 'Omit garage texture',
+            amountCents: 125_000,
+            kind: 'deduct',
+            selected: true,
+          },
+        ],
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const createdQuote = createRes.json().quote;
+    expect(createdQuote.planName).toBe('Zion 2450');
+    expect(createdQuote.subdivisionName).toBe('Cottonwood Hollow');
+    expect(createdQuote.options[0].amountCents).toBe(-125_000);
+    expect(createdQuote.normalizedTotalCents).toBe(875_000);
+
+    // PATCH /:id/options also normalizes positive deduct amounts negatively
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/quotes/${createdQuote.id}/options`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        options: [
+          {
+            id: 'opt-deduct-positive',
+            label: 'Omit garage texture',
+            amountCents: 200_000,
+            kind: 'deduct',
+            selected: true,
+          },
+        ],
+      },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().quote.options[0].amountCents).toBe(-200_000);
+    expect(patchRes.json().quote.normalizedTotalCents).toBe(800_000);
+
+    // Reject normalizedTotalCents < 0 on POST and PATCH
+    const negPostRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 100_000,
+        options: [
+          {
+            id: 'opt-too-big-deduct',
+            label: 'Excessive deduct',
+            amountCents: 250_000,
+            kind: 'deduct',
+            selected: true,
+          },
+        ],
+      },
+    });
+    expect(negPostRes.statusCode).toBe(400);
+    expect(negPostRes.json().error).toBe('InvalidQuoteTotal');
+
+    const negPatchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/quotes/${createdQuote.id}/options`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        options: [
+          {
+            id: 'opt-too-big-deduct',
+            label: 'Excessive deduct',
+            amountCents: 1_500_000,
+            kind: 'deduct',
+            selected: true,
+          },
+        ],
+      },
+    });
+    expect(negPatchRes.statusCode).toBe(400);
+    expect(negPatchRes.json().error).toBe('InvalidQuoteTotal');
+
+    // Reject duplicate costCode in costCodeSplits
+    const dupSplitsRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 500_000,
+        costCodeSplits: [
+          { costCode: '31', amountCents: 250_000 },
+          { costCode: '31', amountCents: 250_000 },
+        ],
+      },
+    });
+    expect(dupSplitsRes.statusCode).toBe(400);
+    expect(dupSplitsRes.json().error).toBe('DuplicateCostCodeSplit');
+
+    await app.close();
+  });
+
+  it('supersedes parent quote on revise, carries attachments forward, and blocks operations on superseded quotes', async () => {
+    const app = await buildApp();
+
+    const q1Res = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 1_500_000,
+      },
+    });
+    expect(q1Res.statusCode).toBe(201);
+    const q1 = q1Res.json().quote;
+
+    const upUrlRes = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q1.id}/attachments/upload-url`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        fileName: 'Q1-Bid.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+      },
+    });
+    expect(upUrlRes.statusCode).toBe(200);
+    const { storageKey } = upUrlRes.json() as { storageKey: string };
+
+    const regAttRes = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q1.id}/attachments`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        attachmentType: 'bid_pdf',
+        fileName: 'Q1-Bid.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+        storageKey,
+        revisionLabel: 'Rev 1',
+      },
+    });
+    expect(regAttRes.statusCode).toBe(201);
+
+    // Revise -> marks q1 superseded and carries attachment to Rev 2
+    const rev2Res = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q1.id}/revise`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        baseAmountCents: 1_450_000,
+        comment: 'Rev 2 price adjustment',
+      },
+    });
+    expect(rev2Res.statusCode).toBe(201);
+    const q2 = rev2Res.json().quote;
+    expect(q2.revisionNumber).toBe(2);
+    expect(q2.attachments).toHaveLength(1);
+    expect(q2.attachments[0].fileName).toBe('Q1-Bid.pdf');
+    expect(q2.attachments[0].quoteId).toBe(q2.id);
+
+    const q1Get = await app.inject({
+      method: 'GET',
+      url: `/api/quotes/${q1.id}`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+    });
+    expect(q1Get.statusCode).toBe(200);
+    expect(q1Get.json().quote.status).toBe('superseded');
+
+    // Revising or deciding a superseded quote returns 409 QuoteSuperseded
+    const reviseSuperseded = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q1.id}/revise`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: { baseAmountCents: 1_400_000 },
+    });
+    expect(reviseSuperseded.statusCode).toBe(409);
+    expect(reviseSuperseded.json().error).toBe('QuoteSuperseded');
+
+    const decideSuperseded = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q1.id}/decision`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: { decision: 'accept' },
+    });
+    expect(decideSuperseded.statusCode).toBe(409);
+    expect(decideSuperseded.json().error).toBe('QuoteSuperseded');
+
+    await app.close();
+  });
+
+  it('guards BudgetLocked on quote accept and CostCodeSplitsMismatch when options change without updating splits', async () => {
+    const app = await buildApp();
+
+    const splitQuoteRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 1_000_000,
+        options: [
+          {
+            id: 'opt-upgrade',
+            label: 'Level 5 finish',
+            amountCents: 200_000,
+            kind: 'upgrade',
+            selected: false,
+          },
+        ],
+        costCodeSplits: [
+          { costCode: '31', amountCents: 700_000 },
+          { costCode: '32', amountCents: 300_000 },
+        ],
+      },
+    });
+    expect(splitQuoteRes.statusCode).toBe(201);
+    const splitQuote = splitQuoteRes.json().quote;
+
+    // Toggling option ON without providing updated costCodeSplits must fail 400 CostCodeSplitsMismatch
+    const mismatchPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/quotes/${splitQuote.id}/options`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        options: [
+          {
+            id: 'opt-upgrade',
+            label: 'Level 5 finish',
+            amountCents: 200_000,
+            kind: 'upgrade',
+            selected: true,
+          },
+        ],
+      },
+    });
+    expect(mismatchPatch.statusCode).toBe(400);
+    expect(mismatchPatch.json().error).toBe('CostCodeSplitsMismatch');
+
+    // Lock home-ch-14 estimate/stage and verify accept returns 409 BudgetLocked
+    const home = demoStore.homes.find((h) => h.id === 'home-ch-14')!;
+    const est = demoStore.estimates.get('home-ch-14')!;
+    home.stage = 'live_budget';
+    est.status = 'approved';
+
+    const lockedAcceptRes = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${splitQuote.id}/decision`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: { decision: 'accept' },
+    });
+    expect(lockedAcceptRes.statusCode).toBe(409);
+    expect(lockedAcceptRes.json().error).toBe('BudgetLocked');
+
+    // Also verify lotAreaSqFt is returned on GET /api/budgets
+    const budgetsRes = await app.inject({
+      method: 'GET',
+      url: '/api/budgets',
+      headers: { 'x-demo-role': 'estimator_approver' },
+    });
+    expect(budgetsRes.statusCode).toBe(200);
+    const ch14Budget = budgetsRes.json().budgets.find((b: { homeId: string }) => b.homeId === 'home-ch-14');
+    expect(ch14Budget.homeTakeoff.lotAreaSqFt).toBe(9800);
+
+    await app.close();
+  });
+
+  it('synthesizes scopeSummary for selection_release PO with empty scopeSummary and renders PO PDF cleanly with long quoteReference and costCodeName', async () => {
+    const app = await buildApp();
+
+    // Create a quote with no vendorQuoteNumber so quoteReference falls back to #id.slice(0, 8)
+    const qRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 1_200_000,
+      },
+    });
+    expect(qRes.statusCode).toBe(201);
+    const quoteId = qRes.json().quote.id as string;
+
+    const srRes = await app.inject({
+      method: 'POST',
+      url: '/api/purchase-orders',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        costCode: '31',
+        subId: 'sub-red-cliffs',
+        poType: 'subcontractor',
+        poKind: 'selection_release',
+        quoteId,
+        scopeSummary: '',
+        totalCents: 0,
+        planRevision: 'Rev 2',
+        selections: [
+          { category: 'Texture Profile', value: 'Light Skip Trowel' },
+          { category: 'Corner Bead', value: 'Square Drywall Bead' },
+        ],
+      },
+    });
+    expect(srRes.statusCode).toBe(201);
+    const po = srRes.json().purchaseOrder;
+    expect(po.scopeSummary).toBe('Light Skip Trowel : Texture Profile; Square Drywall Bead : Corner Bead');
+
+    const pdfRes = await app.inject({
+      method: 'GET',
+      url: `/api/purchase-orders/${po.id}/pdf`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+    });
+    expect(pdfRes.statusCode).toBe(200);
+    expect(pdfRes.rawPayload.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    expect(pdfRes.rawPayload.length).toBeGreaterThan(1024);
+
+    // Direct PDF generator check with very long quoteReference + long costCodeName
+    const longPdfBytes = await generatePurchaseOrderPdf({
+      poNumber: 'CH14-31-99',
+      poKind: 'contract',
+      poType: 'subcontractor',
+      poTitle: 'Long Metadata Overlap Guard Test',
+      status: 'pending_sub_signature',
+      planRevision: 'Rev 12 - Architectural & Structural Addendum B',
+      issuedAt: '2026-12-16T00:00:00.000Z',
+      masterAgreementRef: 'MSA v2026.1',
+      parentPoNumber: 'CH14-31-01-EXTENDED-PARENT',
+      quoteReference: 'VENDOR-QUOTE-2026-SUPER-LONG-REFERENCE-NUMBER-1234567890-ABCDEFG',
+      homeCode: 'CH 14',
+      subdivisionName: 'Crimson Heights',
+      lot: '14',
+      address: '1420 N Crimson View Dr',
+      planName: 'Zion 2450',
+      vendorName: 'Red Cliffs Drywall LLC',
+      costCode: '31',
+      costCodeName: 'Drywall Hang, Tape, Texture, Level 5 Skim Coat & Specialty Corner Bead Package',
+      scopeSummary: 'Full scope summary.',
+      totalCents: 1_200_000,
+      selections: [],
+      lineItems: [],
+    });
+    expect(Buffer.from(longPdfBytes).subarray(0, 5).toString('utf8')).toBe('%PDF-');
+    expect(longPdfBytes.length).toBeGreaterThan(1024);
 
     await app.close();
   });

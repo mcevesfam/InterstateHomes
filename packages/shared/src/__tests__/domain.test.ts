@@ -7,8 +7,12 @@ import {
   calculateFinalBudget,
   calculateNormalizedQuoteTotalCents,
   checkSubComplianceForPO,
+  createPurchaseOrderSchema,
   formatPoNumber,
+  hasDuplicateCostCodeSplits,
   isCostCodeTextValid,
+  normalizeQuoteOptionAmountCents,
+  normalizeQuoteOptions,
   projectHomeownerEstimate,
 } from '../index.js';
 
@@ -331,5 +335,70 @@ describe('LK 25 Alignment (Normalized Quotes & PO Kind Budget Rules)', () => {
     expect(withContractAndCo.billsAndPosCents).toBe(1_975_000);
     expect(withContractAndCo.estimatedFinalCents).toBe(1_975_000);
     expect(withContractAndCo.varianceVsBaseCents).toBe(175_000);
+  });
+
+  it('normalizes quote deduct options negatively and detects duplicate costCodeSplits', () => {
+    expect(normalizeQuoteOptionAmountCents('deduct', 45_000)).toBe(-45_000);
+    expect(normalizeQuoteOptionAmountCents('deduct', -45_000)).toBe(-45_000);
+    expect(normalizeQuoteOptionAmountCents('upgrade', -120_000)).toBe(120_000);
+
+    const normalized = normalizeQuoteOptions([
+      { id: '1', label: 'Upgrade', kind: 'upgrade', amountCents: 120_000, selected: true },
+      { id: '2', label: 'Garage Deduct', kind: 'deduct', amountCents: 45_000, selected: true },
+    ]);
+    expect(normalized[1]?.amountCents).toBe(-45_000);
+
+    // Positive amountCents paired with kind: 'deduct' still subtracts in normalized total calculation
+    const total = calculateNormalizedQuoteTotalCents({
+      baseAmountCents: 1_420_000,
+      taxCents: 40_000,
+      deliveryCents: 15_000,
+      options: [
+        { kind: 'upgrade', amountCents: 120_000, selected: true },
+        { kind: 'deduct', amountCents: 45_000, selected: true },
+      ],
+    });
+    expect(total).toBe(1_550_000);
+
+    expect(hasDuplicateCostCodeSplits([{ costCode: '31' }, { costCode: '34' }])).toBe(false);
+    expect(hasDuplicateCostCodeSplits([{ costCode: '31' }, { costCode: '31' }])).toBe(true);
+  });
+
+  it('allows blank scopeSummary only on selection_release POs with finish selections', () => {
+    const validRelease = createPurchaseOrderSchema.safeParse({
+      homeId: 'h1',
+      costCode: '34',
+      subId: 's1',
+      poType: 'subcontractor',
+      poKind: 'selection_release',
+      scopeSummary: '',
+      totalCents: 0,
+      selections: [{ category: 'Exterior Body Color', value: 'SW 7008 Alabaster' }],
+    });
+    expect(validRelease.success).toBe(true);
+
+    const missingScopeRelease = createPurchaseOrderSchema.safeParse({
+      homeId: 'h1',
+      costCode: '34',
+      subId: 's1',
+      poType: 'subcontractor',
+      poKind: 'selection_release',
+      scopeSummary: '',
+      totalCents: 0,
+      selections: [],
+    });
+    expect(missingScopeRelease.success).toBe(false);
+
+    const missingScopeContract = createPurchaseOrderSchema.safeParse({
+      homeId: 'h1',
+      costCode: '34',
+      subId: 's1',
+      poType: 'subcontractor',
+      poKind: 'contract',
+      scopeSummary: '',
+      totalCents: 100_000,
+      selections: [{ category: 'Exterior Body Color', value: 'SW 7008 Alabaster' }],
+    });
+    expect(missingScopeContract.success).toBe(false);
   });
 });

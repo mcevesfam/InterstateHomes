@@ -26,6 +26,7 @@ interface HomeTakeoffSummary {
   modelName?: string | null;
   parcelNumber?: string | null;
   zoning?: string | null;
+  lotAreaSqFt?: number | null;
   lotPriceCents?: number | null;
   takeoffMetrics?: HomeTakeoffMetrics | null;
 }
@@ -332,8 +333,8 @@ export default function BudgetsPage() {
             LK 25 Budget Sheet &amp; Live Job Cost Handoff
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.7, 5.9 &amp; 11 — Final budget = Signed POs + Fixed amounts. Approval writes
-            one row per cost code (as text) directly to <code>job_cost_budgets</code>.
+            Final budget = Signed POs + Fixed amounts. Approval locks one live job cost budget row
+            per cost code.
           </p>
         </div>
         <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2 shrink-0">
@@ -573,6 +574,14 @@ export default function BudgetsPage() {
                       <strong className="text-white">{selectedBudget.homeTakeoff.zoning}</strong>
                     </span>
                   ) : null}
+                  {selectedBudget.homeTakeoff?.lotAreaSqFt != null ? (
+                    <span>
+                      Lot Area:{' '}
+                      <strong className="text-white tabular-nums">
+                        {Number(selectedBudget.homeTakeoff.lotAreaSqFt).toLocaleString()} sq ft
+                      </strong>
+                    </span>
+                  ) : null}
                   {canSeeInternal && selectedBudget.homeTakeoff?.lotPriceCents != null ? (
                     <span className="text-[#FCAE1A] font-semibold tabular-nums">
                       Lot Price: {formatCurrencyExact(selectedBudget.homeTakeoff.lotPriceCents)}
@@ -671,7 +680,7 @@ export default function BudgetsPage() {
               className="bg-[#FEF3C7]/60 border border-[#FCAE1A] text-[#78350F] rounded-lg px-4 py-3 text-xs space-y-1.5"
             >
               <div className="font-display font-bold">
-                Blocking POs ({selectedBudget.blockingCostCodes.length}) — Signed PO or Fixed/Allowance Entry Required Before Live Handoff
+                Blocking POs ({selectedBudget.blockingCostCodes.length}): Signed PO or Fixed/Allowance Entry Required Before Live Handoff
               </div>
               <ul className="list-disc pl-5 space-y-0.5">
                 {selectedBudget.blockingCostCodes.slice(0, 8).map((b) => (
@@ -1029,11 +1038,11 @@ export default function BudgetsPage() {
         </div>
       )}
 
-      {/* Live Job Cost Budget Table Preview (Section 11) */}
+      {/* Live Job Cost Budget Table Preview */}
       <div className="bg-white border border-[#E3E3DE] rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-[#E3E3DE] flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-display font-bold text-[#111111] min-w-0">
-            Live <code className="break-all">job_cost_budgets</code> Table (Section 11 Schema)
+            Live Job Cost Budgets
           </h2>
           <span className="text-xs text-[#5F5F5A] shrink-0 tabular-nums">
             {liveRows.length} rows

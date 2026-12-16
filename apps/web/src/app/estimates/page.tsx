@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ChevronDown, ChevronRight, Pencil, Printer, X } from 'lucide-react';
 import { COST_CODE_MAP, canAccess, type HomeTakeoffMetrics, type PricingSource } from '@interstate/shared';
@@ -166,6 +166,7 @@ export default function EstimatesPage() {
   const [busyCostCode, setBusyCostCode] = useState<string | null>(null);
   const [homeownerPreview, setHomeownerPreview] = useState<HomeownerProjection | null>(null);
   const [showHomeownerPdf, setShowHomeownerPdf] = useState(false);
+  const [showZeroLines, setShowZeroLines] = useState(false);
   const [showTakeoffDrivers, setShowTakeoffDrivers] = useState(true);
   const [activeOnly, setActiveOnly] = useState(false);
   const [selectedClassification, setSelectedClassification] = useState<string>('all');
@@ -174,6 +175,7 @@ export default function EstimatesPage() {
   // Inline Base Budget quick edit state
   const [inlineBaseCode, setInlineBaseCode] = useState<string | null>(null);
   const [inlineBaseDollars, setInlineBaseDollars] = useState<string>('');
+  const savingBaseBudgetRef = useRef(false);
 
   // Line editor modal state
   const [editDraft, setEditDraft] = useState<EditLineDraft | null>(null);
@@ -392,13 +394,14 @@ export default function EstimatesPage() {
   };
 
   const handleSaveInlineBaseBudget = async (costCode: string) => {
-    if (!homeId || !canBuild) return;
+    if (!homeId || !canBuild || savingBaseBudgetRef.current) return;
     const val = Number(inlineBaseDollars);
     if (!Number.isFinite(val) || val < 0) {
       setActionBanner({ type: 'err', text: 'Base budget must be a non-negative dollar amount.' });
       return;
     }
     const baseBudgetCents = Math.round(val * 100);
+    savingBaseBudgetRef.current = true;
     setBusyCostCode(costCode);
     setActionBanner(null);
     try {
@@ -420,6 +423,7 @@ export default function EstimatesPage() {
         text: err instanceof Error ? err.message : `Failed to update base budget for ${costCode}.`,
       });
     } finally {
+      savingBaseBudgetRef.current = false;
       setBusyCostCode(null);
     }
   };
@@ -620,8 +624,8 @@ export default function EstimatesPage() {
             81-Code Estimate Builder
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.2 &amp; Section 7 — Side-by-side sub pricing, fixed/allowance entries, and
-            Internal vs. Homeowner PDF output.
+            Side-by-side sub pricing, fixed or allowance entries, and Internal vs. Homeowner PDF
+            output.
           </p>
         </div>
         {homes.length > 0 ? (
@@ -749,20 +753,38 @@ export default function EstimatesPage() {
         <div className="max-w-4xl mx-auto space-y-3">
           <div
             data-print-hide="true"
-            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white border border-[#E3E3DE] rounded-lg px-4 py-3"
+            className="print:hidden bg-white border border-[#E3E3DE] rounded-lg px-4 py-3 space-y-2.5"
           >
-            <span className="text-xs text-[#5F5F5A]">
-              Homeowner-safe projection ready for print or PDF export.
-            </span>
-            <button
-              type="button"
-              data-print-hide="true"
-              onClick={() => window.print()}
-              className="w-full sm:w-auto min-h-[44px] flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#111111] text-white text-xs font-display font-bold hover:bg-[#FCAE1A] hover:text-[#111111] transition-colors"
-            >
-              <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
-              Print / Save PDF
-            </button>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-4">
+                <span className="text-xs text-[#5F5F5A]">
+                  Homeowner-safe projection ready for print or PDF export.
+                </span>
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-[#111111] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showZeroLines}
+                    onChange={(e) => setShowZeroLines(e.target.checked)}
+                    className="h-4 w-4 rounded border-[#E3E3DE]"
+                  />
+                  <span>Show $0.00 lines</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                data-print-hide="true"
+                onClick={() => window.print()}
+                className="w-full sm:w-auto min-h-[44px] flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#111111] text-white text-xs font-display font-bold hover:bg-[#FCAE1A] hover:text-[#111111] transition-colors"
+              >
+                <Printer className="w-4 h-4 shrink-0" aria-hidden="true" />
+                Print / Save PDF
+              </button>
+            </div>
+            <div className="bg-[#F4F4F1] border border-[#E3E3DE] rounded-md px-3.5 py-2 text-xs text-[#3B3B38]">
+              <span className="font-semibold text-[#111111]">Rule 10 Verified:</span> Vendor
+              names, unit costs, land (00L), real estate fees (88), fixed overhead (92), profit
+              (93), and margin are stripped from this view.
+            </div>
           </div>
 
           <div className="bg-white border border-[#E3E3DE] rounded-lg p-4 sm:p-8 shadow-sm space-y-5 sm:space-y-6">
@@ -787,38 +809,44 @@ export default function EstimatesPage() {
               <div className="w-[46px] h-1 bg-[#FCAE1A] mt-3" />
             </div>
 
-            <div className="bg-[#F4F4F1] border-l-4 border-[#FCAE1A] rounded-r px-3.5 sm:px-4 py-2.5 text-xs text-[#3B3B38]">
-              Rule 10 Verified: Vendor names, unit costs, land (00L), real estate fees (88), fixed
-              overhead (92), profit (93), and margin are stripped from this view.
-            </div>
-
             <div className="space-y-4">
-              {homeownerPreview.classifications.map((cls) => (
-                <div key={cls.classificationCode} className="border border-[#E3E3DE] rounded-md overflow-hidden">
-                  <div className="flex items-center justify-between gap-3 bg-[#F4F4F1] px-3.5 sm:px-4 py-2 text-xs font-display font-bold text-[#111111]">
-                    <span className="min-w-0">
-                      {cls.classificationCode} {cls.classificationName}
-                    </span>
-                    <span className="shrink-0 tabular-nums">{formatCurrencyExact(cls.totalCents)}</span>
+              {homeownerPreview.classifications
+                .map((cls) => ({
+                  ...cls,
+                  visibleLines: showZeroLines
+                    ? cls.lines
+                    : cls.lines.filter((l) => l.extendedCents !== 0),
+                }))
+                .filter((cls) => showZeroLines || cls.visibleLines.length > 0)
+                .map((cls) => (
+                  <div
+                    key={cls.classificationCode}
+                    className="border border-[#E3E3DE] rounded-md overflow-hidden"
+                  >
+                    <div className="flex items-center justify-between gap-3 bg-[#F4F4F1] px-3.5 sm:px-4 py-2 text-xs font-display font-bold text-[#111111]">
+                      <span className="min-w-0">{cls.classificationName}</span>
+                      <span className="shrink-0 tabular-nums">
+                        {formatCurrencyExact(cls.totalCents)}
+                      </span>
+                    </div>
+                    <div className="divide-y divide-[#E3E3DE]">
+                      {cls.visibleLines.map((l) => (
+                        <div
+                          key={l.costCode}
+                          className="flex items-start justify-between gap-3 px-3.5 sm:px-4 py-2 text-xs"
+                        >
+                          <span className="min-w-0 text-[#111111]">
+                            <span className="font-mono text-[#5F5F5A] mr-2">{l.costCode}</span>
+                            {l.costCodeName}
+                          </span>
+                          <span className="shrink-0 tabular-nums font-medium text-[#111111]">
+                            {formatCurrencyExact(l.extendedCents)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                  <div className="divide-y divide-[#E3E3DE]">
-                    {cls.lines.map((l) => (
-                      <div
-                        key={l.costCode}
-                        className="flex items-start justify-between gap-3 px-3.5 sm:px-4 py-2 text-xs"
-                      >
-                        <span className="min-w-0 text-[#111111]">
-                          <span className="font-mono text-[#5F5F5A] mr-2">{l.costCode}</span>
-                          {l.costCodeName}
-                        </span>
-                        <span className="shrink-0 tabular-nums font-medium text-[#111111]">
-                          {formatCurrencyExact(l.extendedCents)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
+                ))}
             </div>
 
             <div className="flex items-baseline justify-between gap-4 border-t-2 border-[#111111] pt-4 text-sm sm:text-base font-display font-bold text-[#111111]">
@@ -1216,7 +1244,12 @@ export default function EstimatesPage() {
                               <th className="py-2 px-2">Line Item</th>
                               <th className="py-2 px-2">Selected Sub / Side-by-Side</th>
                               <th className="py-2 px-2 text-right">Qty / Unit</th>
-                              <th className="py-2 px-2 text-right">Base Budget</th>
+                              <th
+                                className="py-2 px-2 text-right"
+                                title="Baseline budget target (LK 25) compared against Est. Final Cost"
+                              >
+                                Base Budget
+                              </th>
                               <th className="py-2 px-2 text-right">Est. Final</th>
                               {canBuild ? <th className="py-2 px-2 text-right">Edit</th> : null}
                             </tr>
@@ -1328,6 +1361,7 @@ export default function EstimatesPage() {
                                         onKeyDown={(e) => {
                                           if (e.key === 'Enter') {
                                             e.preventDefault();
+                                            e.stopPropagation();
                                             void handleSaveInlineBaseBudget(line.costCode);
                                           } else if (e.key === 'Escape') {
                                             setInlineBaseCode(null);

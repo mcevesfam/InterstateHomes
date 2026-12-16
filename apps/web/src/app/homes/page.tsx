@@ -386,7 +386,7 @@ function HomeLk25FieldsSection({
           className="w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-[#F4F4F1] hover:bg-[#E3E3DE]/70 text-left transition-colors cursor-pointer"
         >
           <span className="text-xs font-display font-bold text-[#111111]">
-            Takeoff Quantities (LK 25 Drivers — 13 fields)
+            Takeoff Quantities (LK 25 Drivers, 13 fields)
             <span className="ml-2 font-sans font-normal text-[#5F5F5A] tabular-nums">
               ({populatedCount}/13 populated)
             </span>
@@ -802,7 +802,7 @@ export default function HomesPage() {
         <div className="min-w-0">
           <h1 className="text-2xl font-display font-bold text-[#111111]">Homes &amp; Plan Intake</h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.1 — Record subdivision, lot, parcel, LK 25 takeoff drivers, and plan/redline revisions.
+            Record subdivision, lot, parcel, LK 25 takeoff drivers, and plan/redline revisions.
           </p>
         </div>
         {canIntake ? (
@@ -1073,11 +1073,12 @@ export default function HomesPage() {
                     <div className="pt-1 border-t border-[#E3E3DE]/80">
                       <div className="font-medium text-[#111111]">
                         {h.planName}
-                        {h.modelName ? ` (${h.modelName})` : ''} · {h.elevation} ({h.garageHanding})
+                        {h.modelName ? ` (${h.modelName})` : ''} · {h.elevation}{' '}
+                        <span className="whitespace-nowrap">({h.garageHanding})</span>
                       </div>
                       <div className="text-[#5F5F5A] tabular-nums mt-0.5">
                         {h.finishedSqFt.toLocaleString()} sf + {h.garageSqFt.toLocaleString()} gar ·{' '}
-                        {h.bedrooms}bd/{h.baths}ba · {h.stories}st · {h.roofPitch}
+                        {h.bedrooms}bd/{h.baths}ba · {h.stories}-story · {h.roofPitch}
                       </div>
                       {h.porchSqFt || h.rearPorchSqFt || takeoffCount > 0 ? (
                         <div className="text-[11px] text-[#5F5F5A] tabular-nums mt-0.5">
@@ -1208,13 +1209,13 @@ export default function HomesPage() {
                               </span>
                             ) : null}{' '}
                             · {h.elevation}{' '}
-                            <span className="text-xs font-normal text-[#5F5F5A]">
+                            <span className="text-xs font-normal text-[#5F5F5A] whitespace-nowrap">
                               ({h.garageHanding})
                             </span>
                           </div>
                           <div className="text-xs text-[#5F5F5A] tabular-nums">
                             {h.finishedSqFt.toLocaleString()} sf + {h.garageSqFt.toLocaleString()}{' '}
-                            gar · {h.bedrooms}bd/{h.baths}ba · {h.stories}st · {h.roofPitch}
+                            gar · {h.bedrooms}bd/{h.baths}ba · {h.stories}-story · {h.roofPitch}
                             {h.exteriorFinishMix ? ` · ${h.exteriorFinishMix}` : ''}
                           </div>
                           {h.porchSqFt || h.rearPorchSqFt || takeoffCount > 0 ? (
@@ -1306,7 +1307,7 @@ export default function HomesPage() {
             <div className="sticky top-0 z-10 bg-white border-b border-[#E3E3DE] px-4 sm:px-6 py-4 flex items-center justify-between gap-3">
               <div>
                 <h2 id="edit-home-title" className="text-base font-display font-bold text-[#111111]">
-                  Edit {editingHome.homeCode} — Specs &amp; Takeoff Quantities
+                  Edit {editingHome.homeCode}: Specs &amp; Takeoff Quantities
                 </h2>
                 <p className="text-xs text-[#5F5F5A]">
                   {editingHome.subdivisionName} · {editingHome.planRevision}
@@ -1515,7 +1516,7 @@ export default function HomesPage() {
                   id="plans-drawer-title"
                   className="text-base font-display font-bold text-[#111111]"
                 >
-                  {revisionsHome.homeCode} — Plans &amp; Redlines
+                  {revisionsHome.homeCode}: Plans &amp; Redlines
                 </h2>
                 <p className="text-xs text-[#5F5F5A] mt-0.5 truncate">
                   {revisionsHome.planName}

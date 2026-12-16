@@ -287,7 +287,7 @@ export function ReauthModal({
             </span>
             <h2
               id="reauth-modal-title"
-              className="font-display text-sm font-bold text-white truncate"
+              className="font-display text-sm font-bold text-white leading-snug"
             >
               {title}
             </h2>

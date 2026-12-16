@@ -283,7 +283,9 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           scheduledCompletion: po.scheduledCompletion ?? null,
           masterAgreementRef: po.masterAgreementRef ?? null,
           parentPoNumber: parentPo?.poNumber ?? null,
-          quoteReference: quote ? quote.vendorQuoteNumber ?? quote.id : null,
+          quoteReference: quote
+            ? quote.vendorQuoteNumber?.trim() || `#${quote.id.slice(0, 8)}`
+            : null,
           homeCode: home?.homeCode ?? po.homeCode,
           subdivisionName:
             home?.subdivisionName ??
@@ -380,7 +382,9 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         scheduledCompletion: po.scheduledCompletion ?? null,
         masterAgreementRef: po.masterAgreementRef ?? null,
         parentPoNumber: parentPo?.poNumber ?? null,
-        quoteReference: quote ? quote.vendorQuoteNumber ?? quote.id : null,
+        quoteReference: quote
+          ? quote.vendorQuoteNumber?.trim() || `#${quote.id.slice(0, 8)}`
+          : null,
         homeCode: home?.homeCode ?? po.homeId,
         subdivisionName,
         lot: home?.lot ?? '',
@@ -429,6 +433,13 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
       }
       const d = parsed.data;
+      const resolvedScopeSummary =
+        d.poKind === 'selection_release' && !d.scopeSummary.trim()
+          ? (
+              d.selections.map((s) => `${s.value} : ${s.category}`).join('; ') ||
+              'Finish selection release'
+            ).slice(0, 2000)
+          : d.scopeSummary;
       const effectiveTotalCents = d.poKind === 'selection_release' ? 0 : d.totalCents;
       const normalizedLineItems: PoLineItem[] =
         d.poKind === 'selection_release'
@@ -611,7 +622,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           selections: d.selections,
           lineItems: normalizedLineItems,
           poType: d.poType,
-          scopeSummary: d.scopeSummary,
+          scopeSummary: resolvedScopeSummary,
           planRevision: d.planRevision,
           totalCents: effectiveTotalCents,
           masterAgreementRef:
@@ -896,7 +907,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
               selectionsJson: d.selections,
               lineItemsJson: normalizedLineItems,
               poType: d.poType,
-              scopeSummary: d.scopeSummary,
+              scopeSummary: resolvedScopeSummary,
               planRevision: d.planRevision,
               totalCents: effectiveTotalCents,
               masterAgreementRef,

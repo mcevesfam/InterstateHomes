@@ -381,7 +381,7 @@ export function FeedbackWidget() {
   }, [showSnapshotPreview, counts]);
 
   return (
-    <div data-feedback-widget="true" data-print-hide="true">
+    <div data-feedback-widget="true" data-print-hide="true" className="print:hidden">
       {!open ? (
         <div className="hidden md:block fixed bottom-4 right-4 z-50">
           <button

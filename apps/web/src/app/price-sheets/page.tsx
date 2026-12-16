@@ -204,7 +204,7 @@ export default function PriceSheetsPage() {
             Effective-Dated Trade Price Sheets
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.4 &amp; 8.3 — Price sheet changes take effect on a date and never alter already-sent quotes or signed POs.
+            Price sheet changes take effect on a date and never alter already-sent quotes or signed POs.
           </p>
         </div>
         {canCreate ? (

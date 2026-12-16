@@ -195,16 +195,27 @@ async function performApiRequest(
     const { message, errCode, errBody } = await parseErrorResponse(res);
 
     if (isBrowser) {
-      recordNetworkEvent({
-        timestamp: new Date().toISOString(),
-        requestId: echoedRequestId,
-        method,
-        path,
-        status: res.status,
-        durationMs,
-        ok: false,
-        errorMessage: message,
-      });
+      const normalizedPath = (path.split('?')[0] ?? '').replace(/\/+$/, '');
+      const isExpectedChallenge =
+        res.status === 422 ||
+        (res.status === 401 &&
+          (errCode === 'ReauthRequired' ||
+            errBody?.error === 'ReauthRequired' ||
+            normalizedPath.endsWith('/sign') ||
+            normalizedPath.endsWith('/approve')));
+
+      if (!isExpectedChallenge) {
+        recordNetworkEvent({
+          timestamp: new Date().toISOString(),
+          requestId: echoedRequestId,
+          method,
+          path,
+          status: res.status,
+          durationMs,
+          ok: false,
+          errorMessage: message,
+        });
+      }
 
       if (res.status === 401 && (errCode === 'SessionExpired' || errCode === 'SessionTimeout')) {
         window.dispatchEvent(new Event('interstate:session-expired'));

@@ -67,6 +67,9 @@ interface QuoteOption {
   costCodeName: string;
   quotedTotalCents: number;
   normalizedTotalCents?: number;
+  taxCents?: number;
+  deliveryCents?: number;
+  options?: Array<{ label: string; kind: string; amountCents: number; selected: boolean }>;
   vendorQuoteNumber?: string | null;
   exclusions?: string | null;
   rounds?: Array<{
@@ -292,8 +295,24 @@ function PurchaseOrdersContent() {
         const matchedHome = homeList.find((h) => h.id === quote.homeId);
         const matchedSub = subList.find((s) => s.id === quote.subCompanyId);
         const latestComment = quote.rounds?.[quote.rounds.length - 1]?.comment?.trim();
+        const selectedOptions = (quote.options ?? []).filter((opt) => opt.selected);
+        const selectedOptionsSummary =
+          selectedOptions.length > 0
+            ? `Selected Options: ${selectedOptions
+                .map((opt) => {
+                  const amt =
+                    opt.kind === 'deduct'
+                      ? -Math.abs(opt.amountCents)
+                      : opt.kind === 'upgrade'
+                        ? Math.abs(opt.amountCents)
+                        : opt.amountCents;
+                  return `${opt.label} (${amt >= 0 ? '+' : ''}${formatCurrencyExact(amt)})`;
+                })
+                .join(', ')}`
+            : '';
         const scopeParts = [
           latestComment || `Work per ${quote.costCodeName} quote ${quote.vendorQuoteNumber ?? quote.id}.`,
+          selectedOptionsSummary,
           quote.exclusions ? `Exclusions: ${quote.exclusions}` : '',
         ].filter(Boolean);
         const quoteTotalCents = quote.normalizedTotalCents ?? quote.quotedTotalCents;
@@ -452,7 +471,8 @@ function PurchaseOrdersContent() {
       setIssueError({ text: 'Enter a valid non-negative PO dollar amount.' });
       return;
     }
-    if (issueForm.scopeSummary.trim().length < 3) {
+    const hasValidSelection = selectionsDraft.some((s) => s.category.trim() && s.value.trim());
+    if (!(isSelectionRelease && hasValidSelection) && issueForm.scopeSummary.trim().length < 3) {
       setIssueError({ text: 'Provide a scope summary (at least 3 characters).' });
       return;
     }
@@ -669,8 +689,8 @@ function PurchaseOrdersContent() {
             Purchase Orders &amp; Subcontract Agreements
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.6 &amp; 8.2 — Subcontractor POs, $0.00 Selection Releases, Change Orders, and
-            compliance-gated DocuSeal e-signature.
+            Subcontractor POs, $0.00 Selection Releases, Change Orders, and compliance-gated
+            DocuSeal e-signature.
           </p>
         </div>
         {canIssuePo ? (
@@ -966,8 +986,9 @@ function PurchaseOrdersContent() {
                   Issue Purchase Order
                 </h2>
                 {issueForm.quoteId ? (
-                  <p className="text-[11px] text-[#5F5F5A]">
-                    Prefilled from Quote <span className="font-mono">{issueForm.quoteId}</span>
+                  <p className="text-[11px] text-[#5F5F5A]" title={issueForm.quoteId}>
+                    Prefilled from Quote #
+                    <span className="font-mono">{issueForm.quoteId.slice(0, 8)}</span>
                   </p>
                 ) : null}
               </div>
@@ -1177,6 +1198,32 @@ function PurchaseOrdersContent() {
                         ))
                       )}
                     </select>
+                    {(() => {
+                      const pickedSub = subs.find((s) => s.id === issueForm.subId);
+                      const isBlocked =
+                        pickedSub?.complianceStatus?.eligible === false ||
+                        (pickedSub?.complianceStatus as unknown) === 'blocked';
+                      if (!isBlocked) return null;
+                      const reasons =
+                        pickedSub?.complianceStatus &&
+                        typeof pickedSub.complianceStatus === 'object'
+                          ? pickedSub.complianceStatus.blockingReasons ?? []
+                          : [];
+                      return (
+                        <div
+                          role="alert"
+                          className="mt-2 rounded-md border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B] space-y-1"
+                        >
+                          <div className="font-semibold">
+                            Compliance Alert: {pickedSub?.legalName} is currently blocked from PO
+                            issuance.
+                          </div>
+                          {reasons.map((reason, idx) => (
+                            <div key={idx}>• {reason.message}</div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -1453,11 +1500,22 @@ function PurchaseOrdersContent() {
 
                   <div>
                     <label className="block text-xs font-semibold text-[#111111] mb-1">
-                      Scope Summary
+                      Scope Summary{' '}
+                      {issueForm.poKind === 'selection_release' &&
+                      selectionsDraft.some((s) => s.category.trim() && s.value.trim()) ? (
+                        <span className="font-normal text-[#5F5F5A]">
+                          (optional when selections are provided)
+                        </span>
+                      ) : null}
                     </label>
                     <textarea
                       rows={3}
-                      required
+                      required={
+                        !(
+                          issueForm.poKind === 'selection_release' &&
+                          selectionsDraft.some((s) => s.category.trim() && s.value.trim())
+                        )
+                      }
                       placeholder="Describe included work, plan sheets, and delivery terms…"
                       value={issueForm.scopeSummary}
                       onChange={(e) =>
@@ -1516,7 +1574,7 @@ function PurchaseOrdersContent() {
           setPendingSignPoId(null);
         }}
         onVerified={handleReauthVerified}
-        title="Re-verify Password to E-Sign Purchase Order"
+        title="Re-verify Password to E-Sign"
       />
     </div>
   );

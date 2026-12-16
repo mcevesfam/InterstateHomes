@@ -116,6 +116,7 @@ function buildHomeBudgetBundle(params: {
       modelName: params.home.modelName,
       parcelNumber: params.home.parcelNumber,
       zoning: params.home.zoning,
+      lotAreaSqFt: params.home.lotAreaSqFt,
       lotPriceCents: gatedLotPriceCents,
       takeoffMetrics: params.home.takeoffMetrics,
     },

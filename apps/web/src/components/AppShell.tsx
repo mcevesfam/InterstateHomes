@@ -1091,10 +1091,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-4">
+          <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-2.5 sidebar-scroll">
             {groups.map((group) => (
               <div key={group.heading}>
-                <div className="px-2.5 mb-1.5 text-[10px] font-display font-semibold tracking-[0.12em] text-[#9D9D97]">
+                <div className="px-2.5 mb-1 text-[10px] font-display font-semibold tracking-[0.12em] text-[#9D9D97]">
                   {group.heading}
                 </div>
                 <ul className="space-y-0.5">
@@ -1106,7 +1106,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         <Link
                           href={item.href}
                           onClick={() => setMobileNavOpen(false)}
-                          className={`flex items-center justify-between min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-md text-[13px] transition-colors ${
+                          className={`flex items-center justify-between min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-md text-[13px] transition-colors ${
                             active
                               ? 'bg-[#262624] text-white font-semibold ring-1 ring-inset ring-[#FCAE1A]/40'
                               : 'text-[#C9CED8] hover:bg-[#1C1C1A] hover:text-white'
@@ -1143,7 +1143,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Footer: Authenticated Session Panel (cookie session) OR Role Preview Switcher (Demo mode) */}
         {user && authenticated ? (
-          <div className="shrink-0 p-3.5 border-t border-[#2C2C2A] bg-[#0B0B0A] space-y-2.5 safe-bottom md:pb-3.5">
+          <div className="shrink-0 p-3.5 border-t border-white/10 bg-[#0E1320] space-y-2.5 safe-bottom md:pb-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-white truncate">{user.fullName}</div>
@@ -1185,7 +1185,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
         ) : (
-          <div className="shrink-0 p-3.5 border-t border-[#2C2C2A] bg-[#0B0B0A] safe-bottom md:pb-3.5">
+          <div className="shrink-0 p-3.5 border-t border-white/10 bg-[#0E1320] safe-bottom md:pb-3.5">
             <label
               htmlFor="active-role-view-select"
               className="block text-[10px] font-display uppercase tracking-[0.1em] text-[#9D9D97] mb-1.5"
@@ -1218,7 +1218,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ref={mainScrollRef}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-clip overscroll-y-contain [-webkit-overflow-scrolling:touch] md:overflow-visible flex flex-col min-w-0"
       >
-        <main className="flex-1 p-4 pb-6 md:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 pb-20 md:p-6 md:pb-24 max-w-[1440px] w-full mx-auto">
           <AppErrorBoundary>{children}</AppErrorBoundary>
         </main>
       </div>

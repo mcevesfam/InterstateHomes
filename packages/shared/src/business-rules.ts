@@ -251,12 +251,48 @@ export function checkSubComplianceForPO(
   };
 }
 
+export type QuoteOptionKind = 'upgrade' | 'deduct' | 'conditional' | 'tier';
+
+/**
+ * Normalizes a quote option's signed cent amount according to its kind.
+ * Ensures `deduct` options always subtract (-abs) and `upgrade` options always add (+abs).
+ */
+export function normalizeQuoteOptionAmountCents(kind: QuoteOptionKind, amountCents: number): number {
+  if (kind === 'deduct') return -Math.abs(amountCents);
+  if (kind === 'upgrade') return Math.abs(amountCents);
+  return amountCents;
+}
+
+/**
+ * Returns a copy of quote options with every item's `amountCents` signed consistently by `kind`.
+ */
+export function normalizeQuoteOptions<T extends { kind: QuoteOptionKind; amountCents: number }>(
+  options: readonly T[]
+): T[] {
+  return options.map((opt) => ({
+    ...opt,
+    amountCents: normalizeQuoteOptionAmountCents(opt.kind, opt.amountCents),
+  }));
+}
+
+/**
+ * Returns true if `costCodeSplits` contains more than one entry for the same cost code.
+ */
+export function hasDuplicateCostCodeSplits(splits: ReadonlyArray<{ costCode: string }>): boolean {
+  const seen = new Set<string>();
+  for (const split of splits) {
+    if (seen.has(split.costCode)) return true;
+    seen.add(split.costCode);
+  }
+  return false;
+}
+
 export interface NormalizedQuoteTotalInput {
   baseAmountCents: number;
   taxCents?: number;
   deliveryCents?: number;
   allowanceCents?: number;
-  options?: Array<{ amountCents: number; selected: boolean }>;
+  options?: Array<{ amountCents: number; selected: boolean; kind?: QuoteOptionKind }>;
 }
 
 /**
@@ -268,10 +304,11 @@ export interface NormalizedQuoteTotalInput {
 export function calculateNormalizedQuoteTotalCents(input: NormalizedQuoteTotalInput): number {
   const tax = input.taxCents ?? 0;
   const delivery = input.deliveryCents ?? 0;
-  const selectedOptionsTotal = (input.options ?? []).reduce(
-    (sum, opt) => (opt.selected ? sum + opt.amountCents : sum),
-    0
-  );
+  const selectedOptionsTotal = (input.options ?? []).reduce((sum, opt) => {
+    if (!opt.selected) return sum;
+    const signed = opt.kind ? normalizeQuoteOptionAmountCents(opt.kind, opt.amountCents) : opt.amountCents;
+    return sum + signed;
+  }, 0);
   return input.baseAmountCents + tax + delivery + selectedOptionsTotal;
 }
 

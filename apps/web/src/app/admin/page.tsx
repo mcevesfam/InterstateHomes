@@ -617,7 +617,7 @@ export default function AdminPage() {
             Admin Console, Security Settings &amp; Audit Log
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 4 — User provisioning, configurable security defaults, warehouse refresh, and immutable audit log.
+            User provisioning, configurable security defaults, warehouse refresh, and immutable audit log.
           </p>
         </div>
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
@@ -1098,13 +1098,13 @@ export default function AdminPage() {
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-[#E3E3DE] bg-[#F4F4F1] text-[10px] font-display uppercase text-[#5F5F5A]">
-                <th className="py-2.5 px-4">User</th>
-                <th className="py-2.5 px-3">Role</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-3">Google SSO</th>
-                <th className="py-2.5 px-3">MFA</th>
-                <th className="py-2.5 px-3">Last Login</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
+                <th className="py-2.5 px-3">User</th>
+                <th className="py-2.5 px-2.5">Role</th>
+                <th className="py-2.5 px-2.5">Status</th>
+                <th className="py-2.5 px-2.5 whitespace-nowrap">Google SSO</th>
+                <th className="py-2.5 px-2.5">MFA</th>
+                <th className="py-2.5 px-2.5 whitespace-nowrap">Last Login</th>
+                <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E3E3DE]">
@@ -1127,31 +1127,31 @@ export default function AdminPage() {
                   const googleEnabled = Boolean(u.googleSsoEnabled);
                   return (
                     <tr key={u.id} className="hover:bg-[#F4F4F1]/40">
-                      <td className="py-2.5 px-4">
+                      <td className="py-2.5 px-3 min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-[#111111]">{u.fullName}</span>
                           {u.mustChangePassword ? (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E]">
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] whitespace-nowrap">
                               Temp Password
                             </span>
                           ) : null}
                           {u.hasLocalPassword === false ? (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F4F4F1] text-[#3B3B38]">
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#F4F4F1] text-[#3B3B38] whitespace-nowrap">
                               Google-only
                             </span>
                           ) : null}
                         </div>
-                        <div className="text-[#5F5F5A]">{u.email}</div>
+                        <div className="text-[11px] text-[#5F5F5A] break-all">{u.email}</div>
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className="py-2.5 px-2.5">
                         <div>{ROLE_LABELS[u.role] ?? u.role}</div>
                         {u.approvalLimitCents !== null ? (
-                          <div className="text-[11px] text-[#5F5F5A] tabular-nums">
+                          <div className="text-[11px] text-[#5F5F5A] tabular-nums whitespace-nowrap">
                             Limit {formatCurrency(u.approvalLimitCents)}
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className="py-2.5 px-2.5 whitespace-nowrap">
                         <span
                           className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
                             STATUS_BADGES[u.status] ?? STATUS_BADGES.active
@@ -1165,8 +1165,8 @@ export default function AdminPage() {
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-2">
+                      <td className="py-2.5 px-2.5 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
                           <span
                             className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
                               googleEnabled
@@ -1205,14 +1205,17 @@ export default function AdminPage() {
                           </button>
                         </div>
                       </td>
-                      <td className="py-2.5 px-3 text-[#5F5F5A]">
-                        {u.mfaEnabled ? 'Enabled' : 'Not enrolled'}
+                      <td className="py-2.5 px-2.5 text-[#5F5F5A] whitespace-nowrap">
+                        {u.mfaEnabled ? 'Enabled' : 'Not set'}
                       </td>
-                      <td className="py-2.5 px-3 text-[#5F5F5A] tabular-nums">
-                        {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}
+                      <td
+                        className="py-2.5 px-2.5 text-[#5F5F5A] tabular-nums whitespace-nowrap"
+                        title={u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : undefined}
+                      >
+                        {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleDateString() : 'Never'}
                       </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1">
                           {needsUnlock ? (
                             <button
                               type="button"
@@ -1224,7 +1227,7 @@ export default function AdminPage() {
                                   `Unlocked ${u.email}.`
                                 )
                               }
-                              className="px-2.5 py-1 rounded bg-[#FCAE1A] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer"
+                              className="px-2 py-1 text-xs rounded bg-[#FCAE1A] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                             >
                               Unlock
                             </button>
@@ -1233,7 +1236,7 @@ export default function AdminPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => setConfirmResetUser(u)}
-                            className="px-2.5 py-1 rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer"
+                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >
                             Reset Password
                           </button>
@@ -1247,7 +1250,7 @@ export default function AdminPage() {
                                 `${u.status === 'active' ? 'Disabled' : 'Activated'} ${u.email}.`
                               )
                             }
-                            className="px-2.5 py-1 rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer"
+                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >
                             {u.status === 'active' ? 'Disable' : 'Activate'}
                           </button>
@@ -1805,7 +1808,7 @@ export default function AdminPage() {
                   className="font-display text-sm font-bold text-white truncate"
                 >
                   {tempPasswordModal.source === 'invite'
-                    ? 'User Invited — Temporary Password'
+                    ? 'User Invited: Temporary Password'
                     : 'One-Time Temporary Password'}
                 </h2>
               </div>
