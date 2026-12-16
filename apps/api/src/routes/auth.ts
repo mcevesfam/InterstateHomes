@@ -195,6 +195,25 @@ type GoogleAuthOutcome =
       };
     };
 
+async function isDemoGoogleSubInUse(
+  sub: string,
+  ignoreUserId?: string,
+  ignoreAliasId?: string
+): Promise<boolean> {
+  for (const u of demoStore.users) {
+    if (u.id === ignoreUserId) continue;
+    const state = await getOrInitDemoAuthState(u.id);
+    if (state?.googleSub === sub) return true;
+  }
+  return demoStore.userEmailAliases.some(
+    (a) => a.id !== ignoreAliasId && a.googleSub === sub
+  );
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === '23505';
+}
+
 async function resolveDemoUserByEmailOrAlias(emailNormalized: string): Promise<{
   user: DemoUser | null;
   matchedAlias: DemoUserEmailAlias | null;
@@ -329,7 +348,10 @@ async function processGoogleIdentityAuth(params: {
     }
 
     if (matchedAlias) {
-      if (matchedAlias.googleSub && matchedAlias.googleSub !== identity.sub) {
+      if (
+        (matchedAlias.googleSub && matchedAlias.googleSub !== identity.sub) ||
+        (!matchedAlias.googleSub && (await isDemoGoogleSubInUse(identity.sub, undefined, matchedAlias.id)))
+      ) {
         await writeAuditLog({
           actorUserId: user.id,
           actorEmail: user.email,
@@ -341,17 +363,11 @@ async function processGoogleIdentityAuth(params: {
         });
         return { ok: false, error: 'account_mismatch', email };
       }
-      if (!matchedAlias.googleSub) {
-        const subTaken = demoStore.userEmailAliases.some(
-          (a) => a.id !== matchedAlias.id && a.googleSub === identity.sub
-        );
-        if (subTaken) {
-          return { ok: false, error: 'account_mismatch', email };
-        }
-        matchedAlias.googleSub = identity.sub;
-      }
     } else {
-      if (authState.googleSub && authState.googleSub !== identity.sub) {
+      if (
+        (authState.googleSub && authState.googleSub !== identity.sub) ||
+        (!authState.googleSub && (await isDemoGoogleSubInUse(identity.sub, user.id)))
+      ) {
         await writeAuditLog({
           actorUserId: user.id,
           actorEmail: user.email,
@@ -362,10 +378,6 @@ async function processGoogleIdentityAuth(params: {
           afterValues: { mode },
         });
         return { ok: false, error: 'account_mismatch', email };
-      }
-
-      if (!authState.googleSub) {
-        authState.googleSub = identity.sub;
       }
     }
 
@@ -393,6 +405,13 @@ async function processGoogleIdentityAuth(params: {
       if (!memSession || memSession.userId !== user.id || memSession.revokedAt !== null) {
         return { ok: false, error: 'account_mismatch', email };
       }
+
+      if (matchedAlias && !matchedAlias.googleSub) {
+        matchedAlias.googleSub = identity.sub;
+      } else if (!matchedAlias && !authState.googleSub) {
+        authState.googleSub = identity.sub;
+      }
+
       memSession.lastReauthAt = now;
       memSession.lastActivityAt = now;
       request.actor.lastReauthAt = now;
@@ -412,6 +431,12 @@ async function processGoogleIdentityAuth(params: {
         mode: 'reauth',
         reauthenticatedAt: new Date(now).toISOString(),
       };
+    }
+
+    if (matchedAlias && !matchedAlias.googleSub) {
+      matchedAlias.googleSub = identity.sub;
+    } else if (!matchedAlias && !authState.googleSub) {
+      authState.googleSub = identity.sub;
     }
 
     authState.failedLoginAttempts = 0;
@@ -501,40 +526,17 @@ async function processGoogleIdentityAuth(params: {
       });
       return { ok: false, error: 'account_mismatch', email };
     }
-    if (!matchedAlias.googleSub) {
-      try {
-        await db
-          .update(userEmailAliases)
-          .set({ googleSub: identity.sub })
-          .where(eq(userEmailAliases.id, matchedAlias.id));
-      } catch {
-        return { ok: false, error: 'account_mismatch', email };
-      }
-    }
-  } else {
-    if (user.googleSub && user.googleSub !== identity.sub) {
-      await writeAuditLog({
-        actorUserId: user.id,
-        actorEmail: user.email,
-        action: 'auth.google_sub_mismatch',
-        entityType: 'user',
-        entityId: user.id,
-        ipAddress: request.ip,
-        afterValues: { mode },
-      });
-      return { ok: false, error: 'account_mismatch', email };
-    }
-
-    if (!user.googleSub) {
-      try {
-        await db
-          .update(users)
-          .set({ googleSub: identity.sub, updatedAt: new Date(now) })
-          .where(eq(users.id, user.id));
-      } catch {
-        return { ok: false, error: 'account_mismatch', email };
-      }
-    }
+  } else if (user.googleSub && user.googleSub !== identity.sub) {
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.google_sub_mismatch',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: request.ip,
+      afterValues: { mode },
+    });
+    return { ok: false, error: 'account_mismatch', email };
   }
 
   if (mode === 'reauth') {
@@ -572,6 +574,50 @@ async function processGoogleIdentityAuth(params: {
       return { ok: false, error: 'account_mismatch', email };
     }
 
+    if (matchedAlias && !matchedAlias.googleSub) {
+      try {
+        await db
+          .update(userEmailAliases)
+          .set({ googleSub: identity.sub })
+          .where(and(eq(userEmailAliases.id, matchedAlias.id), isNull(userEmailAliases.googleSub)));
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          await writeAuditLog({
+            actorUserId: user.id,
+            actorEmail: user.email,
+            action: 'auth.google_sub_mismatch',
+            entityType: 'user',
+            entityId: user.id,
+            ipAddress: request.ip,
+            afterValues: { mode, loginViaAlias: matchedAlias.email },
+          });
+          return { ok: false, error: 'account_mismatch', email };
+        }
+        throw err;
+      }
+    } else if (!matchedAlias && !user.googleSub) {
+      try {
+        await db
+          .update(users)
+          .set({ googleSub: identity.sub, updatedAt: new Date(now) })
+          .where(and(eq(users.id, user.id), isNull(users.googleSub)));
+      } catch (err) {
+        if (isPgUniqueViolation(err)) {
+          await writeAuditLog({
+            actorUserId: user.id,
+            actorEmail: user.email,
+            action: 'auth.google_sub_mismatch',
+            entityType: 'user',
+            entityId: user.id,
+            ipAddress: request.ip,
+            afterValues: { mode },
+          });
+          return { ok: false, error: 'account_mismatch', email };
+        }
+        throw err;
+      }
+    }
+
     request.actor.lastReauthAt = now;
 
     await writeAuditLog({
@@ -589,6 +635,50 @@ async function processGoogleIdentityAuth(params: {
       mode: 'reauth',
       reauthenticatedAt: new Date(now).toISOString(),
     };
+  }
+
+  if (matchedAlias && !matchedAlias.googleSub) {
+    try {
+      await db
+        .update(userEmailAliases)
+        .set({ googleSub: identity.sub })
+        .where(and(eq(userEmailAliases.id, matchedAlias.id), isNull(userEmailAliases.googleSub)));
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: 'auth.google_sub_mismatch',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { mode, loginViaAlias: matchedAlias.email },
+        });
+        return { ok: false, error: 'account_mismatch', email };
+      }
+      throw err;
+    }
+  } else if (!matchedAlias && !user.googleSub) {
+    try {
+      await db
+        .update(users)
+        .set({ googleSub: identity.sub, updatedAt: new Date(now) })
+        .where(and(eq(users.id, user.id), isNull(users.googleSub)));
+    } catch (err) {
+      if (isPgUniqueViolation(err)) {
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: 'auth.google_sub_mismatch',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { mode },
+        });
+        return { ok: false, error: 'account_mismatch', email };
+      }
+      throw err;
+    }
   }
 
   await db
@@ -711,12 +801,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
     const emailLimit = checkAuthAttemptLimit('forgot', emailNormalized, 5);
     const ipLimit = checkAuthAttemptLimit('forgot', `ip:${request.ip}`, 20);
-    recordFailedAuthAttempt('forgot', emailNormalized);
-    recordFailedAuthAttempt('forgot', `ip:${request.ip}`);
-
     if (!emailLimit.allowed || !ipLimit.allowed) {
       return reply.status(200).send(genericResponse);
     }
+    recordFailedAuthAttempt('forgot', emailNormalized);
+    recordFailedAuthAttempt('forgot', `ip:${request.ip}`);
 
     const rawToken = generateSessionToken();
     const tokenHash = hashToken(rawToken);
@@ -1966,10 +2055,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       return reply.status(401).send({ error: 'Unauthorized', message: 'Authentication required.' });
     }
 
-    const existingUser = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+    const { user: existingUser, matchedAlias } = await resolveDemoUserByEmailOrAlias(emailNormalized);
     const existingAuthState = existingUser ? await getOrInitDemoAuthState(existingUser.id) : null;
     const resolvedSub =
       parsed.data.sub?.trim() ||
+      matchedAlias?.googleSub ||
       existingAuthState?.googleSub ||
       `demo-sub-${emailNormalized}`;
 

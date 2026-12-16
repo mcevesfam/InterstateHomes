@@ -58,7 +58,7 @@ const userRoleSchema = z.enum([
 ]);
 
 const createAdminUserSchema = z.object({
-  email: z.string().email().max(200),
+  email: z.string().trim().email().max(200),
   fullName: z.string().min(1).max(120),
   role: userRoleSchema,
   password: z.string().max(200).optional(),
@@ -95,7 +95,24 @@ const createUserAliasSchema = z.object({
   email: z.string().trim().email().max(255),
 });
 
-async function isPgEmailInUse(db: ReturnType<typeof getDb>, emailNormalized: string): Promise<boolean> {
+class AdminRouteError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly errorCode: string,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === '23505';
+}
+
+async function isPgEmailInUse(
+  db: Pick<ReturnType<typeof getDb>, 'select'>,
+  emailNormalized: string
+): Promise<boolean> {
   const [[primaryMatch], [aliasMatch]] = await Promise.all([
     db
       .select({ id: users.id })
@@ -501,18 +518,13 @@ export async function registerAdminRoutes(app: FastifyInstance) {
             googleLinked: false,
             mustChangePassword,
             hasLocalPassword: Boolean(passwordHash),
+            emailAliases: [],
           },
           ...(generatedPassword ? { temporaryPassword: generatedPassword } : {}),
         });
       }
 
       const db = getDb();
-      if (await isPgEmailInUse(db, emailNormalized)) {
-        return reply.status(409).send({
-          error: 'DuplicateEmail',
-          message: `A user or alias with email "${emailNormalized}" already exists.`,
-        });
-      }
 
       let validSubId: string | null = null;
       if (subCompanyId) {
@@ -530,22 +542,47 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         validSubId = subRow.id;
       }
 
-      const [inserted] = await db
-        .insert(users)
-        .values({
-          email: emailNormalized,
-          fullName: d.fullName.trim(),
-          role: d.role,
-          subCompanyId: validSubId,
-          passwordHash,
-          mfaEnabled: false,
-          approvalLimitCents: d.approvalLimitCents ?? null,
-          status: 'active',
-          googleSsoEnabled,
-          mustChangePassword,
-          failedLoginAttempts: 0,
-        })
-        .returning();
+      let inserted: typeof users.$inferSelect;
+      try {
+        inserted = await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${emailNormalized}))`);
+          if (await isPgEmailInUse(tx, emailNormalized)) {
+            throw new AdminRouteError(
+              409,
+              'DuplicateEmail',
+              `A user or alias with email "${emailNormalized}" already exists.`
+            );
+          }
+          const [row] = await tx
+            .insert(users)
+            .values({
+              email: emailNormalized,
+              fullName: d.fullName.trim(),
+              role: d.role,
+              subCompanyId: validSubId,
+              passwordHash,
+              mfaEnabled: false,
+              approvalLimitCents: d.approvalLimitCents ?? null,
+              status: 'active',
+              googleSsoEnabled,
+              mustChangePassword,
+              failedLoginAttempts: 0,
+            })
+            .returning();
+          return row!;
+        });
+      } catch (err) {
+        if (err instanceof AdminRouteError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
+        }
+        if (isPgUniqueViolation(err)) {
+          return reply.status(409).send({
+            error: 'DuplicateEmail',
+            message: `A user or alias with email "${emailNormalized}" already exists.`,
+          });
+        }
+        throw err;
+      }
 
       await writeAuditLog({
         actorUserId: request.actor.userId,
@@ -635,33 +672,44 @@ export async function registerAdminRoutes(app: FastifyInstance) {
 
       if (!isValidUuid(id)) return reply.status(404).send({ error: 'UserNotFound' });
       const db = getDb();
-      const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
-      if (!target) return reply.status(404).send({ error: 'UserNotFound' });
-
-      if (await isPgEmailInUse(db, emailNormalized)) {
-        return reply.status(409).send({
-          error: 'DuplicateEmail',
-          message: `Email "${emailNormalized}" is already assigned to an account.`,
-        });
-      }
-
       let insertedRow: typeof userEmailAliases.$inferSelect;
       try {
-        const [row] = await db
-          .insert(userEmailAliases)
-          .values({
-            userId: target.id,
-            email: emailNormalized,
-            createdByUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-          })
-          .returning();
-        insertedRow = row!;
-      } catch {
-        return reply.status(409).send({
-          error: 'DuplicateEmail',
-          message: `Email "${emailNormalized}" is already assigned to an account.`,
+        insertedRow = await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${emailNormalized}))`);
+          const [target] = await tx.select({ id: users.id, email: users.email }).from(users).where(eq(users.id, id)).limit(1);
+          if (!target) {
+            throw new AdminRouteError(404, 'UserNotFound', 'Target user was not found.');
+          }
+          if (await isPgEmailInUse(tx, emailNormalized)) {
+            throw new AdminRouteError(
+              409,
+              'DuplicateEmail',
+              `Email "${emailNormalized}" is already assigned to an account.`
+            );
+          }
+          const [row] = await tx
+            .insert(userEmailAliases)
+            .values({
+              userId: target.id,
+              email: emailNormalized,
+              createdByUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+            })
+            .returning();
+          return row!;
         });
+      } catch (err) {
+        if (err instanceof AdminRouteError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
+        }
+        if (isPgUniqueViolation(err)) {
+          return reply.status(409).send({
+            error: 'DuplicateEmail',
+            message: `Email "${emailNormalized}" is already assigned to an account.`,
+          });
+        }
+        throw err;
       }
+      const [target] = await db.select({ id: users.id, email: users.email }).from(users).where(eq(users.id, id)).limit(1);
 
       await writeAuditLog({
         actorUserId: request.actor.userId,
@@ -698,6 +746,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         );
         if (idx === -1) return reply.status(404).send({ error: 'AliasNotFound' });
         const [removed] = demoStore.userEmailAliases.splice(idx, 1);
+        invalidateUserDemoPasswordResetTokens(id);
 
         await writeAuditLog({
           actorUserId: request.actor.userId,
@@ -716,10 +765,18 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         return reply.status(404).send({ error: 'AliasNotFound' });
       }
       const db = getDb();
-      const [deleted] = await db
-        .delete(userEmailAliases)
-        .where(and(eq(userEmailAliases.id, aliasId), eq(userEmailAliases.userId, id)))
-        .returning();
+      const deleted = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .delete(userEmailAliases)
+          .where(and(eq(userEmailAliases.id, aliasId), eq(userEmailAliases.userId, id)))
+          .returning();
+        if (!row) return null;
+        await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: new Date() })
+          .where(and(eq(passwordResetTokens.userId, id), isNull(passwordResetTokens.usedAt)));
+        return row;
+      });
       if (!deleted) return reply.status(404).send({ error: 'AliasNotFound' });
 
       await writeAuditLog({
@@ -1184,6 +1241,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       const now = new Date();
       await db.transaction(async (tx) => {
         for (const email of validEmails) {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${email}))`);
           let [existing] = await tx
             .select({ id: users.id, googleSsoEnabled: users.googleSsoEnabled })
             .from(users)
@@ -1215,20 +1273,28 @@ export async function registerAdminRoutes(app: FastifyInstance) {
               enabledCount += 1;
             }
           } else if (createMissing) {
-            await tx.insert(users).values({
-              email,
-              fullName: deriveFullNameFromEmail(email),
-              role: defaultRole,
-              subCompanyId: validSubId,
-              passwordHash: null,
-              mfaEnabled: false,
-              approvalLimitCents: null,
-              status: 'active',
-              googleSsoEnabled: true,
-              mustChangePassword: false,
-              failedLoginAttempts: 0,
-            });
-            createdCount += 1;
+            try {
+              await tx.insert(users).values({
+                email,
+                fullName: deriveFullNameFromEmail(email),
+                role: defaultRole,
+                subCompanyId: validSubId,
+                passwordHash: null,
+                mfaEnabled: false,
+                approvalLimitCents: null,
+                status: 'active',
+                googleSsoEnabled: true,
+                mustChangePassword: false,
+                failedLoginAttempts: 0,
+              });
+              createdCount += 1;
+            } catch (err) {
+              if (isPgUniqueViolation(err)) {
+                alreadyEnabledCount += 1;
+              } else {
+                throw err;
+              }
+            }
           } else {
             skipped.push(email);
           }
@@ -1309,20 +1375,54 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           return reply.status(404).send({ error: 'GoogleAccessRequestNotFound' });
         }
 
-        accessReq.status = 'approved';
-        accessReq.reviewedByUserId = request.actor.userId;
-        accessReq.reviewedAt = now;
-
         const emailNormalized = accessReq.email.trim().toLowerCase();
-        const aliasHit = demoStore.userEmailAliases.find(
-          (a) => a.email.toLowerCase() === emailNormalized
-        );
+        const primaryMatch = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+        const aliasHit = primaryMatch
+          ? undefined
+          : demoStore.userEmailAliases.find((a) => a.email.toLowerCase() === emailNormalized);
         let targetUser =
-          demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized) ??
+          primaryMatch ??
           (aliasHit ? demoStore.users.find((u) => u.id === aliasHit.userId) : undefined);
 
         if (targetUser) {
           const authState = (await getOrInitDemoAuthState(targetUser.id))!;
+          if (authState.status === 'disabled' || targetUser.status === 'disabled') {
+            return reply.status(409).send({
+              error: 'AccountDisabled',
+              message: 'User account is disabled. Reactivate the user explicitly before approving Google Sign-In.',
+            });
+          }
+
+          if (accessReq.googleSub) {
+            const subCollisionInAliases = demoStore.userEmailAliases.some(
+              (a) => a.id !== aliasHit?.id && a.googleSub === accessReq.googleSub
+            );
+            let subCollisionInUsers = false;
+            for (const other of demoStore.users) {
+              if (!aliasHit && other.id === targetUser.id) continue;
+              const otherState = await getOrInitDemoAuthState(other.id);
+              if (otherState?.googleSub === accessReq.googleSub) {
+                subCollisionInUsers = true;
+                break;
+              }
+            }
+            if (
+              subCollisionInAliases ||
+              subCollisionInUsers ||
+              (aliasHit && aliasHit.googleSub && aliasHit.googleSub !== accessReq.googleSub) ||
+              (!aliasHit && authState.googleSub && authState.googleSub !== accessReq.googleSub)
+            ) {
+              return reply.status(409).send({
+                error: 'GoogleSubConflict',
+                message: 'This Google account is already linked to another identity.',
+              });
+            }
+          }
+
+          accessReq.status = 'approved';
+          accessReq.reviewedByUserId = request.actor.userId;
+          accessReq.reviewedAt = now;
+
           if (d?.role) {
             targetUser.role = d.role;
             targetUser.subCompanyId =
@@ -1332,9 +1432,18 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           authState.status = 'active';
           authState.failedLoginAttempts = 0;
           authState.googleSsoEnabled = true;
-          if (!authState.googleSub && accessReq.googleSub) {
-            authState.googleSub = accessReq.googleSub;
+
+          if (accessReq.googleSub) {
+            if (aliasHit) {
+              if (!aliasHit.googleSub) aliasHit.googleSub = accessReq.googleSub;
+            } else if (!authState.googleSub) {
+              authState.googleSub = accessReq.googleSub;
+            }
           }
+
+          const userAliases = demoStore.userEmailAliases
+            .filter((a) => a.userId === targetUser!.id)
+            .map((a) => ({ id: a.id, email: a.email, createdAt: a.createdAt }));
 
           await writeAuditLog({
             actorUserId: request.actor.userId,
@@ -1343,7 +1452,12 @@ export async function registerAdminRoutes(app: FastifyInstance) {
             entityType: 'google_access_request',
             entityId: accessReq.id,
             ipAddress: request.ip,
-            afterValues: { email: emailNormalized, userId: targetUser.id, role: targetUser.role },
+            afterValues: {
+              email: emailNormalized,
+              userId: targetUser.id,
+              role: targetUser.role,
+              ...(aliasHit ? { aliasId: aliasHit.id } : {}),
+            },
           });
 
           return {
@@ -1357,8 +1471,31 @@ export async function registerAdminRoutes(app: FastifyInstance) {
               googleLinked: Boolean(authState.googleSub),
               mustChangePassword: Boolean(authState.mustChangePassword),
               hasLocalPassword: Boolean(authState.passwordHash),
+              emailAliases: userAliases,
             },
           };
+        }
+
+        accessReq.status = 'approved';
+        accessReq.reviewedByUserId = request.actor.userId;
+        accessReq.reviewedAt = now;
+
+        if (accessReq.googleSub) {
+          const subCollision =
+            demoStore.userEmailAliases.some((a) => a.googleSub === accessReq.googleSub) ||
+            (await (async () => {
+              for (const other of demoStore.users) {
+                const st = await getOrInitDemoAuthState(other.id);
+                if (st?.googleSub === accessReq.googleSub) return true;
+              }
+              return false;
+            })());
+          if (subCollision) {
+            return reply.status(409).send({
+              error: 'GoogleSubConflict',
+              message: 'This Google account is already linked to another user.',
+            });
+          }
         }
 
         const role: UserRole = d?.role ?? 'homeowner';
@@ -1447,84 +1584,170 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       const nowDate = new Date(now);
-      const { updatedReq, targetUser } = await db.transaction(async (tx) => {
-        const [reqRow] = await tx
-          .update(googleAccessRequests)
-          .set({
-            status: 'approved',
-            reviewedByUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-            reviewedAt: nowDate,
-          })
-          .where(eq(googleAccessRequests.id, accessReq.id))
-          .returning();
+      let txResult: {
+        updatedReq: typeof googleAccessRequests.$inferSelect;
+        targetUser: typeof users.$inferSelect;
+        aliases: Array<{ id: string; email: string; createdAt: string }>;
+      };
+      try {
+        txResult = await db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${emailNormalized}))`);
 
-        let [existingUser] = await tx
-          .select()
-          .from(users)
-          .where(sql`lower(${users.email}) = ${emailNormalized}`)
-          .limit(1);
-        if (!existingUser) {
-          const [aliasHit] = await tx
-            .select({ userId: userEmailAliases.userId })
-            .from(userEmailAliases)
-            .where(sql`lower(${userEmailAliases.email}) = ${emailNormalized}`)
+          let [existingUser] = await tx
+            .select()
+            .from(users)
+            .where(sql`lower(${users.email}) = ${emailNormalized}`)
             .limit(1);
-          if (aliasHit) {
-            [existingUser] = await tx
+          let matchedAliasRow: typeof userEmailAliases.$inferSelect | undefined;
+          if (!existingUser) {
+            const [aliasHit] = await tx
               .select()
-              .from(users)
-              .where(eq(users.id, aliasHit.userId))
+              .from(userEmailAliases)
+              .where(sql`lower(${userEmailAliases.email}) = ${emailNormalized}`)
               .limit(1);
+            if (aliasHit) {
+              matchedAliasRow = aliasHit;
+              [existingUser] = await tx
+                .select()
+                .from(users)
+                .where(eq(users.id, aliasHit.userId))
+                .limit(1);
+            }
           }
-        }
 
-        let userRow: typeof users.$inferSelect;
-        if (existingUser) {
-          const nextRole = chosenRole ?? (existingUser.role as UserRole);
-          const nextSubId =
-            nextRole === 'subcontractor'
-              ? validSubId ?? existingUser.subCompanyId
-              : chosenRole
-                ? null
-                : existingUser.subCompanyId;
-          const [updated] = await tx
-            .update(users)
+          let userRow: typeof users.$inferSelect;
+          if (existingUser) {
+            if (existingUser.status === 'disabled') {
+              throw new AdminRouteError(
+                409,
+                'AccountDisabled',
+                'User account is disabled. Reactivate the user explicitly before approving Google Sign-In.'
+              );
+            }
+
+            if (accessReq.googleSub) {
+              const targetConflict = matchedAliasRow
+                ? Boolean(matchedAliasRow.googleSub && matchedAliasRow.googleSub !== accessReq.googleSub)
+                : Boolean(existingUser.googleSub && existingUser.googleSub !== accessReq.googleSub);
+              if (targetConflict) {
+                throw new AdminRouteError(
+                  409,
+                  'GoogleSubConflict',
+                  'This Google account is already linked to another identity.'
+                );
+              }
+            }
+
+            const nextRole = chosenRole ?? (existingUser.role as UserRole);
+            const nextSubId =
+              nextRole === 'subcontractor'
+                ? validSubId ?? existingUser.subCompanyId
+                : chosenRole
+                  ? null
+                  : existingUser.subCompanyId;
+
+            if (matchedAliasRow) {
+              if (accessReq.googleSub && !matchedAliasRow.googleSub) {
+                await tx
+                  .update(userEmailAliases)
+                  .set({ googleSub: accessReq.googleSub })
+                  .where(and(eq(userEmailAliases.id, matchedAliasRow.id), isNull(userEmailAliases.googleSub)));
+              }
+              const [updated] = await tx
+                .update(users)
+                .set({
+                  role: nextRole,
+                  subCompanyId: nextSubId,
+                  status: 'active',
+                  failedLoginAttempts: 0,
+                  googleSsoEnabled: true,
+                  updatedAt: nowDate,
+                })
+                .where(eq(users.id, existingUser.id))
+                .returning();
+              userRow = updated!;
+            } else {
+              const [updated] = await tx
+                .update(users)
+                .set({
+                  role: nextRole,
+                  subCompanyId: nextSubId,
+                  status: 'active',
+                  failedLoginAttempts: 0,
+                  googleSsoEnabled: true,
+                  googleSub: existingUser.googleSub ?? accessReq.googleSub ?? null,
+                  updatedAt: nowDate,
+                })
+                .where(eq(users.id, existingUser.id))
+                .returning();
+              userRow = updated!;
+            }
+          } else {
+            const finalRole: UserRole = chosenRole ?? 'homeowner';
+            const [inserted] = await tx
+              .insert(users)
+              .values({
+                email: emailNormalized,
+                fullName: accessReq.fullName?.trim() || deriveFullNameFromEmail(emailNormalized),
+                role: finalRole,
+                subCompanyId: finalRole === 'subcontractor' ? validSubId : null,
+                passwordHash: null,
+                mfaEnabled: false,
+                approvalLimitCents: null,
+                status: 'active',
+                googleSsoEnabled: true,
+                googleSub: accessReq.googleSub ?? null,
+                mustChangePassword: false,
+                failedLoginAttempts: 0,
+              })
+              .returning();
+            userRow = inserted!;
+          }
+
+          const [reqRow] = await tx
+            .update(googleAccessRequests)
             .set({
-              role: nextRole,
-              subCompanyId: nextSubId,
-              status: 'active',
-              failedLoginAttempts: 0,
-              googleSsoEnabled: true,
-              googleSub: existingUser.googleSub ?? accessReq.googleSub ?? null,
-              updatedAt: nowDate,
+              status: 'approved',
+              reviewedByUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+              reviewedAt: nowDate,
             })
-            .where(eq(users.id, existingUser.id))
+            .where(eq(googleAccessRequests.id, accessReq.id))
             .returning();
-          userRow = updated!;
-        } else {
-          const finalRole: UserRole = chosenRole ?? 'homeowner';
-          const [inserted] = await tx
-            .insert(users)
-            .values({
-              email: emailNormalized,
-              fullName: accessReq.fullName?.trim() || deriveFullNameFromEmail(emailNormalized),
-              role: finalRole,
-              subCompanyId: finalRole === 'subcontractor' ? validSubId : null,
-              passwordHash: null,
-              mfaEnabled: false,
-              approvalLimitCents: null,
-              status: 'active',
-              googleSsoEnabled: true,
-              googleSub: accessReq.googleSub ?? null,
-              mustChangePassword: false,
-              failedLoginAttempts: 0,
-            })
-            .returning();
-          userRow = inserted!;
-        }
 
-        return { updatedReq: reqRow!, targetUser: userRow };
-      });
+          const userAliases = await tx
+            .select({
+              id: userEmailAliases.id,
+              email: userEmailAliases.email,
+              createdAt: userEmailAliases.createdAt,
+            })
+            .from(userEmailAliases)
+            .where(eq(userEmailAliases.userId, userRow.id))
+            .orderBy(asc(userEmailAliases.createdAt));
+
+          return {
+            updatedReq: reqRow!,
+            targetUser: userRow,
+            aliases: userAliases.map((a) => ({
+              id: a.id,
+              email: a.email,
+              createdAt: a.createdAt.toISOString(),
+            })),
+          };
+        });
+      } catch (err) {
+        if (err instanceof AdminRouteError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
+        }
+        if (isPgUniqueViolation(err)) {
+          return reply.status(409).send({
+            error: 'GoogleSubConflict',
+            message: 'Email or Google account is already linked to another user.',
+          });
+        }
+        throw err;
+      }
+
+      const { updatedReq, targetUser, aliases } = txResult;
 
       await writeAuditLog({
         actorUserId: request.actor.userId,
@@ -1553,6 +1776,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           mustChangePassword: Boolean(targetUser.mustChangePassword),
           hasLocalPassword: Boolean(targetUser.passwordHash),
           lastLoginAt: targetUser.lastLoginAt ? targetUser.lastLoginAt.toISOString() : null,
+          emailAliases: aliases,
         },
       };
     }

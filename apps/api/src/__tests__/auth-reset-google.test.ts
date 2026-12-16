@@ -1202,13 +1202,106 @@ describe('Auth Password Reset & Google SSO Flows', () => {
     });
     expect(badPrimary5.statusCode).toBe(423);
 
-    // 6. Removing alias revokes login via that alias
+    // 6. Failed reauth on an unpinned alias must NOT pin googleSub, and approving an alias Google request preserves existing role + pins alias sub
+    const unlockChaseRes = await app.inject({
+      method: 'PATCH',
+      url: '/api/admin/users/usr-chase',
+      headers: { 'x-demo-role': 'admin' },
+      payload: { unlock: true, status: 'active' },
+    });
+    expect(unlockChaseRes.statusCode).toBe(200);
+
+    const secondaryAliasRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/usr-chase/aliases',
+      headers: { 'x-demo-role': 'admin' },
+      payload: { email: 'chase@myinterstatehome.com' },
+    });
+    expect(secondaryAliasRes.statusCode).toBe(201);
+
+    // Log in as Amanda (different user) and attempt Google reauth matching Chase's unpinned alias -> fails & must not pin
+    const amandaLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'amanda@interstatehomes.com', password: defaultPassword },
+    });
+    expect(amandaLogin.statusCode).toBe(200);
+    const amandaCookie = extractCookieValue(amandaLogin.headers['set-cookie'], SESSION_COOKIE_NAME);
+
+    const reauthCrossUserStart = await startGoogleFlow(app, {
+      mode: 'reauth',
+      sessionCookie: amandaCookie,
+    });
+    setGoogleCodeExchangerForTests(async () => ({
+      sub: 'sub-stolen-alias-attempt',
+      email: 'chase@myinterstatehome.com',
+      emailVerified: true,
+      fullName: 'Chase Stratton',
+    }));
+    const reauthCrossRes = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=reauth-cross&state=${encodeURIComponent(reauthCrossUserStart.state)}`,
+      headers: {
+        cookie: `${SESSION_COOKIE_NAME}=${amandaCookie}; ih_google_oauth_state=${reauthCrossUserStart.stateCookie}`,
+      },
+    });
+    expect(reauthCrossRes.statusCode).toBe(302);
+    expect(parseQueryParam(reauthCrossRes.headers.location as string, 'googleError')).toBe(
+      'account_mismatch'
+    );
+    const unpinnedAlias = demoStore.userEmailAliases.find(
+      (a) => a.email === 'chase@myinterstatehome.com'
+    );
+    expect(unpinnedAlias?.googleSub).toBeNull();
+
+    // Disable Google SSO on Chase so alias sign-in creates a pending request, then approve without role overwrite
+    chaseAuth!.googleSsoEnabled = false;
+    const deniedStart = await startGoogleFlow(app, { mode: 'login' });
+    setGoogleCodeExchangerForTests(async () => ({
+      sub: 'sub-valid-myinterstate-chase',
+      email: 'chase@myinterstatehome.com',
+      emailVerified: true,
+      fullName: 'Chase Stratton',
+    }));
+    await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=req-alias&state=${encodeURIComponent(deniedStart.state)}`,
+      headers: { cookie: `ih_google_oauth_state=${deniedStart.stateCookie}` },
+    });
+    const reqListRes = await app.inject({
+      method: 'GET',
+      url: '/api/admin/google-access-requests',
+      headers: { 'x-demo-role': 'admin' },
+    });
+    const pendingReqId = reqListRes.json().requests.find(
+      (r: { email: string; status: string }) =>
+        r.email === 'chase@myinterstatehome.com' && r.status === 'pending'
+    )?.id as string;
+    expect(pendingReqId).toBeTruthy();
+
+    const approveAliasReq = await app.inject({
+      method: 'POST',
+      url: `/api/admin/google-access-requests/${pendingReqId}/approve`,
+      headers: { 'x-demo-role': 'admin' },
+      payload: {},
+    });
+    expect(approveAliasReq.statusCode).toBe(200);
+    expect(approveAliasReq.json().user.role).toBe('admin');
+    expect(chaseAuth!.googleSub).toBe('sub-primary-chase-google');
+    expect(
+      demoStore.userEmailAliases.find((a) => a.email === 'chase@myinterstatehome.com')?.googleSub
+    ).toBe('sub-valid-myinterstate-chase');
+
+    // 7. Removing alias invalidates pending reset tokens and revokes login via that alias
     const delAlias = await app.inject({
       method: 'DELETE',
       url: `/api/admin/users/usr-chase/aliases/${aliasId}`,
       headers: { 'x-demo-role': 'admin' },
     });
     expect(delAlias.statusCode).toBe(200);
+    for (const tok of demoPasswordResetTokens.values()) {
+      if (tok.userId === 'usr-chase') expect(tok.usedAt).not.toBeNull();
+    }
 
     const postDeleteLogin = await app.inject({
       method: 'POST',

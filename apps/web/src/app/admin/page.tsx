@@ -471,10 +471,26 @@ export default function AdminPage() {
     }
   };
 
-  const handleApproveGoogleRequest = async (req: GoogleAccessRequestRow) => {
-    const selectedRole = requestRoleDrafts[req.id] ?? 'project_manager';
+  const handleApproveGoogleRequest = async (
+    req: GoogleAccessRequestRow,
+    existingUserMatch?: AdminUserRow
+  ) => {
+    const draftRole = requestRoleDrafts[req.id];
+    const selectedRole = draftRole ?? existingUserMatch?.role ?? 'project_manager';
     const selectedSubId = requestSubDrafts[req.id] ?? '';
-    if (selectedRole === 'subcontractor' && !selectedSubId) {
+    if (!existingUserMatch && selectedRole === 'subcontractor' && !selectedSubId) {
+      setNotice({
+        type: 'err',
+        text: `Select a subcontractor company before approving ${req.email} as Subcontractor Portal.`,
+      });
+      return;
+    }
+    if (
+      existingUserMatch &&
+      draftRole === 'subcontractor' &&
+      !selectedSubId &&
+      !existingUserMatch.subCompanyId
+    ) {
       setNotice({
         type: 'err',
         text: `Select a subcontractor company before approving ${req.email} as Subcontractor Portal.`,
@@ -485,9 +501,12 @@ export default function AdminPage() {
     setBusyRequestId(req.id);
     setNotice(null);
     try {
-      const payload: Record<string, unknown> = { role: selectedRole };
-      if (selectedRole === 'subcontractor' && selectedSubId) {
-        payload.subCompanyId = selectedSubId;
+      const payload: Record<string, unknown> = {};
+      if (!existingUserMatch || draftRole) {
+        payload.role = selectedRole;
+        if (selectedRole === 'subcontractor' && selectedSubId) {
+          payload.subCompanyId = selectedSubId;
+        }
       }
       await apiFetch(`/api/admin/google-access-requests/${req.id}/approve`, {
         method: 'POST',
@@ -497,7 +516,9 @@ export default function AdminPage() {
       });
       setNotice({
         type: 'ok',
-        text: `Approved Google Sign-In for ${req.email} (${ROLE_LABELS[selectedRole] ?? selectedRole}).`,
+        text: existingUserMatch
+          ? `Approved Google Sign-In for ${existingUserMatch.fullName} (${ROLE_LABELS[selectedRole] ?? selectedRole}).`
+          : `Approved Google Sign-In for ${req.email} (${ROLE_LABELS[selectedRole] ?? selectedRole}).`,
       });
       await loadAll();
     } catch (err: unknown) {
@@ -924,7 +945,14 @@ export default function AdminPage() {
               {visibleRequests.map((req) => {
                 const isPending = req.status === 'pending';
                 const isBusy = busyRequestId === req.id;
-                const selectedRole = requestRoleDrafts[req.id] ?? 'project_manager';
+                const reqEmailLower = req.email.trim().toLowerCase();
+                const existingMatch = users.find(
+                  (u) =>
+                    u.email.toLowerCase() === reqEmailLower ||
+                    (u.emailAliases ?? []).some((a) => a.email.toLowerCase() === reqEmailLower)
+                );
+                const selectedRole =
+                  requestRoleDrafts[req.id] ?? existingMatch?.role ?? 'project_manager';
                 const selectedSubId = requestSubDrafts[req.id] ?? '';
                 return (
                   <div
@@ -936,6 +964,12 @@ export default function AdminPage() {
                         <span className="font-display font-bold text-[#111111] break-all">
                           {req.email}
                         </span>
+                        {existingMatch ? (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#DBEAFE] text-[#1E40AF]">
+                            Matches {existingMatch.fullName} (
+                            {ROLE_LABELS[existingMatch.role] ?? existingMatch.role})
+                          </span>
+                        ) : null}
                         <span
                           className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
                             REQUEST_STATUS_BADGES[req.status] ?? 'bg-[#F4F4F1] text-[#5F5F5A]'
@@ -1001,7 +1035,7 @@ export default function AdminPage() {
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => void handleApproveGoogleRequest(req)}
+                            onClick={() => void handleApproveGoogleRequest(req, existingMatch)}
                             className="flex-1 sm:flex-none min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-md bg-[#111111] text-white font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] transition-colors disabled:opacity-50 cursor-pointer"
                           >
                             {isBusy ? 'Processing…' : 'Approve & Allow Google'}
@@ -1101,11 +1135,12 @@ export default function AdminPage() {
                           </button>
                           <button
                             type="button"
+                            disabled={savingAlias}
                             onClick={() => {
                               setAliasEditUserId(null);
                               setAliasDraftEmail('');
                             }}
-                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] text-[#5F5F5A]"
+                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] text-[#5F5F5A] disabled:opacity-50"
                           >
                             Cancel
                           </button>
@@ -1113,11 +1148,12 @@ export default function AdminPage() {
                       ) : (
                         <button
                           type="button"
+                          disabled={savingAlias || isBusy}
                           onClick={() => {
                             setAliasEditUserId(u.id);
                             setAliasDraftEmail('');
                           }}
-                          className="mt-1 text-[11px] font-semibold text-[#8A5A00] hover:underline cursor-pointer"
+                          className="mt-1 text-[11px] font-semibold text-[#8A5A00] hover:underline cursor-pointer disabled:opacity-50"
                         >
                           + Add Login Alias
                         </button>
@@ -1320,11 +1356,12 @@ export default function AdminPage() {
                               </button>
                               <button
                                 type="button"
+                                disabled={savingAlias}
                                 onClick={() => {
                                   setAliasEditUserId(null);
                                   setAliasDraftEmail('');
                                 }}
-                                className="px-1.5 py-0.5 text-[10px] rounded border border-[#E3E3DE] text-[#5F5F5A] cursor-pointer"
+                                className="px-1.5 py-0.5 text-[10px] rounded border border-[#E3E3DE] text-[#5F5F5A] cursor-pointer disabled:opacity-50"
                               >
                                 Cancel
                               </button>
@@ -1332,11 +1369,12 @@ export default function AdminPage() {
                           ) : (
                             <button
                               type="button"
+                              disabled={savingAlias || isBusy}
                               onClick={() => {
                                 setAliasEditUserId(u.id);
                                 setAliasDraftEmail('');
                               }}
-                              className="text-[10px] font-semibold text-[#8A5A00] hover:underline cursor-pointer whitespace-nowrap"
+                              className="text-[10px] font-semibold text-[#8A5A00] hover:underline cursor-pointer whitespace-nowrap disabled:opacity-50"
                             >
                               + Alias
                             </button>
