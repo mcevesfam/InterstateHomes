@@ -1467,7 +1467,7 @@ export default function QuotesPage() {
                               {q.rounds.length} {q.rounds.length === 1 ? 'round' : 'rounds'}
                             </span>
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {q.status !== 'superseded' &&
+                              {(q.status === 'sent' || q.status === 'sub_adjusted') &&
                                 (canIssueQuotes ||
                                   (canRespondOwn && q.subCompanyId === subCompanyId)) && (
                                   <button
@@ -1839,7 +1839,7 @@ export default function QuotesPage() {
                 ) : null}
 
                 <div className="flex flex-col sm:flex-row sm:flex-wrap sm:justify-end gap-2.5">
-                  {q.status !== 'superseded' &&
+                  {(q.status === 'sent' || q.status === 'sub_adjusted') &&
                     (canIssueQuotes || (canRespondOwn && q.subCompanyId === subCompanyId)) && (
                       <button
                         type="button"

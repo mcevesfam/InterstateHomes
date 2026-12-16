@@ -1106,6 +1106,50 @@ describe('Option 1 LK 25 Alignment API & Security', () => {
     expect(decideSuperseded.statusCode).toBe(409);
     expect(decideSuperseded.json().error).toBe('QuoteSuperseded');
 
+    // Reject revising finalized (accepted / rejected) quotes with 409 InvalidQuoteState, and enforce BudgetLocked on /accept
+    const acceptQ2 = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q2.id}/decision`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: { decision: 'accept' },
+    });
+    expect(acceptQ2.statusCode).toBe(200);
+
+    const reviseAccepted = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${q2.id}/revise`,
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-red-cliffs' },
+      payload: { baseAmountCents: 1_200_000 },
+    });
+    expect(reviseAccepted.statusCode).toBe(409);
+    expect(reviseAccepted.json().error).toBe('InvalidQuoteState');
+
+    const sentQuoteRes = await app.inject({
+      method: 'POST',
+      url: '/api/quotes',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        homeId: 'home-ch-14',
+        subCompanyId: 'sub-red-cliffs',
+        costCode: '31',
+        responseDeadline: '2026-12-20',
+        baseAmountCents: 900_000,
+      },
+    });
+    expect(sentQuoteRes.statusCode).toBe(201);
+    const sentQuote = sentQuoteRes.json().quote;
+
+    const homeToLock = demoStore.homes.find((h) => h.id === 'home-ch-14')!;
+    homeToLock.stage = 'live_budget';
+
+    const subAcceptLocked = await app.inject({
+      method: 'POST',
+      url: `/api/quotes/${sentQuote.id}/accept`,
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-red-cliffs' },
+    });
+    expect(subAcceptLocked.statusCode).toBe(409);
+    expect(subAcceptLocked.json().error).toBe('BudgetLocked');
+
     await app.close();
   });
 

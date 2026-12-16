@@ -49,6 +49,16 @@ import {
 
 const MAX_QUOTE_ATTACHMENT_MB = 25;
 
+class QuoteRouteConflictError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly errorCode: string,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
 // Backward-compatible create payload: supports full LK 25 createQuoteSchema AND legacy quotedTotalCents callers.
 const createQuoteRequestSchema = createQuoteSchema
   .extend({
@@ -808,6 +818,20 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
             message: 'Cannot revise a superseded quote revision.',
           });
         }
+        if (parent.status !== 'sent' && parent.status !== 'sub_adjusted') {
+          return reply.status(409).send({
+            error: 'InvalidQuoteState',
+            message: `Cannot revise a finalized quote ("${parent.status}").`,
+          });
+        }
+        const parentHome = demoStore.homes.find((h) => h.id === parent.homeId);
+        const parentEst = demoStore.estimates.get(parent.homeId);
+        if (parentHome?.stage === 'live_budget' || parentEst?.status === 'approved') {
+          return reply.status(409).send({
+            error: 'BudgetLocked',
+            message: 'Cannot revise a quote on an approved or live job cost budget.',
+          });
+        }
 
         const parentRevisionNumber = parent.revisionNumber ?? 1;
         const revisionNumber = parentRevisionNumber + 1;
@@ -917,6 +941,28 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           message: 'Cannot revise a superseded quote revision.',
         });
       }
+      if (parent.status !== 'sent' && parent.status !== 'sub_adjusted') {
+        return reply.status(409).send({
+          error: 'InvalidQuoteState',
+          message: `Cannot revise a finalized quote ("${parent.status}").`,
+        });
+      }
+
+      const [[parentHome], [parentEst]] = await Promise.all([
+        db.select().from(homes).where(eq(homes.id, parent.homeId)).limit(1),
+        db
+          .select()
+          .from(estimates)
+          .where(eq(estimates.homeId, parent.homeId))
+          .orderBy(desc(estimates.versionNumber))
+          .limit(1),
+      ]);
+      if (parentHome?.stage === 'live_budget' || parentEst?.status === 'approved') {
+        return reply.status(409).send({
+          error: 'BudgetLocked',
+          message: 'Cannot revise a quote on an approved or live job cost budget.',
+        });
+      }
 
       const parentRevisionNumber = parent.revisionNumber ?? 1;
       const revisionNumber = parentRevisionNumber + 1;
@@ -924,86 +970,117 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       const comment = d.comment?.trim() || `Revision ${revisionNumber} issued.`;
       const quoteKind = d.quoteKind ?? 'revision';
 
-      const createdId = await db.transaction(async (tx) => {
-        const [inserted] = await tx
-          .insert(quotes)
-          .values({
-            homeId: parent.homeId,
-            estimateId: parent.estimateId,
-            subCompanyId: parent.subCompanyId,
-            costCode: parent.costCode,
-            status: initialStatus,
-            responseDeadline: d.responseDeadline ?? parent.responseDeadline,
-            quotedTotalCents: normalizedTotalCents,
-            quoteKind,
-            revisionNumber,
-            parentQuoteId: rootParentId,
-            vendorQuoteNumber: d.vendorQuoteNumber ?? parent.vendorQuoteNumber ?? null,
-            vendorQuoteDate: d.vendorQuoteDate ?? parent.vendorQuoteDate ?? null,
-            validUntil: d.validUntil ?? parent.validUntil ?? null,
-            baseAmountCents: d.baseAmountCents,
-            taxCents: d.taxCents,
-            deliveryCents: d.deliveryCents,
-            allowanceCents: d.allowanceCents,
-            paymentTerms: d.paymentTerms ?? parent.paymentTerms ?? null,
-            exclusions: d.exclusions ?? parent.exclusions ?? null,
-            optionsJson: normalizedOptions,
-            costCodeSplitsJson: d.costCodeSplits,
-            snapshotJson: {
-              parentQuoteId: rootParentId,
-              revisedFromQuoteId: parent.id,
-              revisionNumber,
-              quoteKind,
+      let createdId: string;
+      try {
+        createdId = await db.transaction(async (tx) => {
+          const [txHome] = await tx.select().from(homes).where(eq(homes.id, parent.homeId)).limit(1);
+          const [txEst] = await tx
+            .select()
+            .from(estimates)
+            .where(eq(estimates.homeId, parent.homeId))
+            .orderBy(desc(estimates.versionNumber))
+            .limit(1);
+          if (txHome?.stage === 'live_budget' || txEst?.status === 'approved') {
+            throw new QuoteRouteConflictError(
+              409,
+              'BudgetLocked',
+              'Cannot revise a quote on an approved or live job cost budget.'
+            );
+          }
+
+          const [superseded] = await tx
+            .update(quotes)
+            .set({ status: 'superseded' })
+            .where(and(eq(quotes.id, parent.id), inArray(quotes.status, ['sent', 'sub_adjusted'])))
+            .returning({ id: quotes.id });
+          if (!superseded) {
+            throw new QuoteRouteConflictError(
+              409,
+              'InvalidQuoteState',
+              'Quote revision state changed concurrently and cannot be revised.'
+            );
+          }
+
+          const [inserted] = await tx
+            .insert(quotes)
+            .values({
+              homeId: parent.homeId,
+              estimateId: parent.estimateId,
+              subCompanyId: parent.subCompanyId,
+              costCode: parent.costCode,
+              status: initialStatus,
+              responseDeadline: d.responseDeadline ?? parent.responseDeadline,
               quotedTotalCents: normalizedTotalCents,
+              quoteKind,
+              revisionNumber,
+              parentQuoteId: rootParentId,
+              vendorQuoteNumber: d.vendorQuoteNumber ?? parent.vendorQuoteNumber ?? null,
+              vendorQuoteDate: d.vendorQuoteDate ?? parent.vendorQuoteDate ?? null,
+              validUntil: d.validUntil ?? parent.validUntil ?? null,
               baseAmountCents: d.baseAmountCents,
               taxCents: d.taxCents,
               deliveryCents: d.deliveryCents,
               allowanceCents: d.allowanceCents,
-              options: normalizedOptions,
-              costCodeSplits: d.costCodeSplits,
-              proposedQuantity: d.proposedQuantity ?? null,
-              sentAt: new Date().toISOString(),
-            },
-          })
-          .returning({ id: quotes.id });
+              paymentTerms: d.paymentTerms ?? parent.paymentTerms ?? null,
+              exclusions: d.exclusions ?? parent.exclusions ?? null,
+              optionsJson: normalizedOptions,
+              costCodeSplitsJson: d.costCodeSplits,
+              snapshotJson: {
+                parentQuoteId: rootParentId,
+                revisedFromQuoteId: parent.id,
+                revisionNumber,
+                quoteKind,
+                quotedTotalCents: normalizedTotalCents,
+                baseAmountCents: d.baseAmountCents,
+                taxCents: d.taxCents,
+                deliveryCents: d.deliveryCents,
+                allowanceCents: d.allowanceCents,
+                options: normalizedOptions,
+                costCodeSplits: d.costCodeSplits,
+                proposedQuantity: d.proposedQuantity ?? null,
+                sentAt: new Date().toISOString(),
+              },
+            })
+            .returning({ id: quotes.id });
 
-        await tx
-          .update(quotes)
-          .set({ status: 'superseded' })
-          .where(eq(quotes.id, parent.id));
+          await tx.insert(quoteRounds).values({
+            quoteId: inserted!.id,
+            roundNumber: 1,
+            actorType: roundActorType,
+            actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+            proposedTotalCents: normalizedTotalCents,
+            proposedQuantity: d.proposedQuantity !== undefined ? String(d.proposedQuantity) : null,
+            comment,
+          });
 
-        await tx.insert(quoteRounds).values({
-          quoteId: inserted!.id,
-          roundNumber: 1,
-          actorType: roundActorType,
-          actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-          proposedTotalCents: normalizedTotalCents,
-          proposedQuantity: d.proposedQuantity !== undefined ? String(d.proposedQuantity) : null,
-          comment,
+          const parentAttRows = await tx
+            .select()
+            .from(quoteAttachments)
+            .where(eq(quoteAttachments.quoteId, parent.id));
+          if (parentAttRows.length > 0) {
+            await tx.insert(quoteAttachments).values(
+              parentAttRows.map((att) => ({
+                quoteId: inserted!.id,
+                attachmentType: att.attachmentType,
+                fileName: att.fileName,
+                contentType: att.contentType,
+                fileSizeBytes: att.fileSizeBytes,
+                storageKey: att.storageKey,
+                revisionLabel: att.revisionLabel,
+                uploadedBy: att.uploadedBy,
+                uploadedAt: att.uploadedAt,
+              }))
+            );
+          }
+
+          return inserted!.id;
         });
-
-        const parentAttRows = await tx
-          .select()
-          .from(quoteAttachments)
-          .where(eq(quoteAttachments.quoteId, parent.id));
-        if (parentAttRows.length > 0) {
-          await tx.insert(quoteAttachments).values(
-            parentAttRows.map((att) => ({
-              quoteId: inserted!.id,
-              attachmentType: att.attachmentType,
-              fileName: att.fileName,
-              contentType: att.contentType,
-              fileSizeBytes: att.fileSizeBytes,
-              storageKey: att.storageKey,
-              revisionLabel: att.revisionLabel,
-              uploadedBy: att.uploadedBy,
-              uploadedAt: att.uploadedAt,
-            }))
-          );
+      } catch (err) {
+        if (err instanceof QuoteRouteConflictError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
         }
-
-        return inserted!.id;
-      });
+        throw err;
+      }
 
       await writeAuditLog({
         actorUserId: request.actor.userId,
@@ -1612,7 +1689,6 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
 
         const prevTotal = quote.quotedTotalCents;
         quote.status = 'sub_adjusted';
-        if (d.costCodeSplits !== undefined) quote.costCodeSplits = d.costCodeSplits;
         quote.rounds.push({
           roundNumber: quote.rounds.length + 1,
           actorType: 'subcontractor',
@@ -1689,7 +1765,6 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
           .update(quotes)
           .set({
             status: 'sub_adjusted',
-            ...(d.costCodeSplits !== undefined ? { costCodeSplitsJson: d.costCodeSplits } : {}),
           })
           .where(eq(quotes.id, quote.id));
 
@@ -1749,6 +1824,14 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
             message: `Cannot accept a quote with status "${quote.status}".`,
           });
         }
+        const home = demoStore.homes.find((h) => h.id === quote.homeId);
+        const est = demoStore.estimates.get(quote.homeId);
+        if (home?.stage === 'live_budget' || est?.status === 'approved') {
+          return reply.status(409).send({
+            error: 'BudgetLocked',
+            message: 'Cannot accept a quote onto an approved or live job cost budget.',
+          });
+        }
 
         const prevStatus = quote.status;
         quote.status = 'accepted';
@@ -1789,6 +1872,27 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         });
       }
 
+      const [[home], [quoteEst], [latestEst]] = await Promise.all([
+        db.select().from(homes).where(eq(homes.id, quote.homeId)).limit(1),
+        db.select().from(estimates).where(eq(estimates.id, quote.estimateId)).limit(1),
+        db
+          .select()
+          .from(estimates)
+          .where(eq(estimates.homeId, quote.homeId))
+          .orderBy(desc(estimates.versionNumber))
+          .limit(1),
+      ]);
+      if (
+        home?.stage === 'live_budget' ||
+        quoteEst?.status === 'approved' ||
+        latestEst?.status === 'approved'
+      ) {
+        return reply.status(409).send({
+          error: 'BudgetLocked',
+          message: 'Cannot accept a quote onto an approved or live job cost budget.',
+        });
+      }
+
       const existingRounds = await db
         .select({ roundNumber: quoteRounds.roundNumber })
         .from(quoteRounds)
@@ -1796,21 +1900,51 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
       const nextRoundNumber =
         existingRounds.reduce((max, r) => Math.max(max, r.roundNumber), 0) + 1;
 
-      await db.transaction(async (tx) => {
-        await tx
-          .update(quotes)
-          .set({ status: 'accepted', decidedAt: new Date() })
-          .where(eq(quotes.id, quote.id));
+      try {
+        await db.transaction(async (tx) => {
+          const [txHome] = await tx.select().from(homes).where(eq(homes.id, quote.homeId)).limit(1);
+          const [txLatestEst] = await tx
+            .select()
+            .from(estimates)
+            .where(eq(estimates.homeId, quote.homeId))
+            .orderBy(desc(estimates.versionNumber))
+            .limit(1);
+          if (txHome?.stage === 'live_budget' || txLatestEst?.status === 'approved') {
+            throw new QuoteRouteConflictError(
+              409,
+              'BudgetLocked',
+              'Cannot accept a quote onto an approved or live job cost budget.'
+            );
+          }
 
-        await tx.insert(quoteRounds).values({
-          quoteId: quote.id,
-          roundNumber: nextRoundNumber,
-          actorType: 'subcontractor',
-          actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-          proposedTotalCents: quote.quotedTotalCents,
-          comment: 'Accepted quote as issued.',
+          const [acceptedRow] = await tx
+            .update(quotes)
+            .set({ status: 'accepted', decidedAt: new Date() })
+            .where(and(eq(quotes.id, quote.id), eq(quotes.status, 'sent')))
+            .returning({ id: quotes.id });
+          if (!acceptedRow) {
+            throw new QuoteRouteConflictError(
+              409,
+              'InvalidQuoteState',
+              'Quote state changed concurrently and cannot be accepted.'
+            );
+          }
+
+          await tx.insert(quoteRounds).values({
+            quoteId: quote.id,
+            roundNumber: nextRoundNumber,
+            actorType: 'subcontractor',
+            actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+            proposedTotalCents: quote.quotedTotalCents,
+            comment: 'Accepted quote as issued.',
+          });
         });
-      });
+      } catch (err) {
+        if (err instanceof QuoteRouteConflictError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
+        }
+        throw err;
+      }
 
       await writeAuditLog({
         actorUserId: request.actor.userId,
@@ -2129,83 +2263,138 @@ export async function registerQuoteRoutes(app: FastifyInstance) {
         acceptedNormalizedTotal = normalizedTotal;
       }
 
-      await db.transaction(async (tx) => {
-        if (parsed.data.decision === 'accept' && acceptedNormalizedTotal !== null) {
-          nextStatus = 'accepted';
-          await tx
-            .update(quotes)
-            .set({
-              baseAmountCents: acceptedBaseAmount,
-              optionsJson: acceptedOptions,
-              quotedTotalCents: acceptedNormalizedTotal,
-              status: 'accepted',
-              decidedAt: new Date(),
-            })
-            .where(eq(quotes.id, quote.id));
+      try {
+        await db.transaction(async (tx) => {
+          if (parsed.data.decision === 'accept' && acceptedNormalizedTotal !== null) {
+            const [txHome] = await tx.select().from(homes).where(eq(homes.id, quote.homeId)).limit(1);
+            const [txQuoteEst] = await tx
+              .select()
+              .from(estimates)
+              .where(eq(estimates.id, quote.estimateId))
+              .limit(1);
+            const [txLatestEst] = await tx
+              .select()
+              .from(estimates)
+              .where(eq(estimates.homeId, quote.homeId))
+              .orderBy(desc(estimates.versionNumber))
+              .limit(1);
+            if (
+              txHome?.stage === 'live_budget' ||
+              txQuoteEst?.status === 'approved' ||
+              txLatestEst?.status === 'approved'
+            ) {
+              throw new QuoteRouteConflictError(
+                409,
+                'BudgetLocked',
+                'Cannot accept a quote onto an approved or live job cost budget.'
+              );
+            }
 
-          const pricingSource = sub?.companyType === 'supplier' ? 'supplier' : 'sub';
-          if (splits.length > 0) {
-            for (const split of splits) {
+            nextStatus = 'accepted';
+            const [updated] = await tx
+              .update(quotes)
+              .set({
+                baseAmountCents: acceptedBaseAmount,
+                optionsJson: acceptedOptions,
+                quotedTotalCents: acceptedNormalizedTotal,
+                status: 'accepted',
+                decidedAt: new Date(),
+              })
+              .where(and(eq(quotes.id, quote.id), inArray(quotes.status, ['sent', 'sub_adjusted'])))
+              .returning({ id: quotes.id });
+            if (!updated) {
+              throw new QuoteRouteConflictError(
+                409,
+                'InvalidQuoteState',
+                'Quote state changed concurrently and cannot be modified.'
+              );
+            }
+
+            const pricingSource = sub?.companyType === 'supplier' ? 'supplier' : 'sub';
+            if (splits.length > 0) {
+              for (const split of splits) {
+                await tx
+                  .update(estimateLines)
+                  .set({
+                    selectedSubId: quote.subCompanyId,
+                    quantity: '1',
+                    unit: 'LS',
+                    unitPriceCents: split.amountCents,
+                    extendedCents: split.amountCents,
+                    pricingSource,
+                    isAllowanceOrFixed: false,
+                  })
+                  .where(
+                    and(
+                      eq(estimateLines.estimateId, quote.estimateId),
+                      eq(estimateLines.costCode, split.costCode)
+                    )
+                  );
+              }
+            } else {
               await tx
                 .update(estimateLines)
                 .set({
                   selectedSubId: quote.subCompanyId,
                   quantity: '1',
                   unit: 'LS',
-                  unitPriceCents: split.amountCents,
-                  extendedCents: split.amountCents,
+                  unitPriceCents: acceptedNormalizedTotal,
+                  extendedCents: acceptedNormalizedTotal,
                   pricingSource,
                   isAllowanceOrFixed: false,
                 })
                 .where(
                   and(
                     eq(estimateLines.estimateId, quote.estimateId),
-                    eq(estimateLines.costCode, split.costCode)
+                    eq(estimateLines.costCode, quote.costCode)
                   )
                 );
             }
-          } else {
-            await tx
-              .update(estimateLines)
-              .set({
-                selectedSubId: quote.subCompanyId,
-                quantity: '1',
-                unit: 'LS',
-                unitPriceCents: acceptedNormalizedTotal,
-                extendedCents: acceptedNormalizedTotal,
-                pricingSource,
-                isAllowanceOrFixed: false,
-              })
-              .where(
-                and(
-                  eq(estimateLines.estimateId, quote.estimateId),
-                  eq(estimateLines.costCode, quote.costCode)
-                )
+          } else if (parsed.data.decision === 'reject') {
+            nextStatus = 'rejected';
+            const [updated] = await tx
+              .update(quotes)
+              .set({ status: 'rejected', decidedAt: new Date() })
+              .where(and(eq(quotes.id, quote.id), inArray(quotes.status, ['sent', 'sub_adjusted'])))
+              .returning({ id: quotes.id });
+            if (!updated) {
+              throw new QuoteRouteConflictError(
+                409,
+                'InvalidQuoteState',
+                'Quote state changed concurrently and cannot be modified.'
               );
-          }
-        } else if (parsed.data.decision === 'reject') {
-          nextStatus = 'rejected';
-          await tx
-            .update(quotes)
-            .set({ status: 'rejected', decidedAt: new Date() })
-            .where(eq(quotes.id, quote.id));
-        } else {
-          nextStatus = 'sent';
-          await tx
-            .update(quotes)
-            .set({ status: 'sent' })
-            .where(eq(quotes.id, quote.id));
+            }
+          } else {
+            nextStatus = 'sent';
+            const [updated] = await tx
+              .update(quotes)
+              .set({ status: 'sent' })
+              .where(and(eq(quotes.id, quote.id), inArray(quotes.status, ['sent', 'sub_adjusted'])))
+              .returning({ id: quotes.id });
+            if (!updated) {
+              throw new QuoteRouteConflictError(
+                409,
+                'InvalidQuoteState',
+                'Quote state changed concurrently and cannot be modified.'
+              );
+            }
 
-          await tx.insert(quoteRounds).values({
-            quoteId: quote.id,
-            roundNumber: (latest?.roundNumber ?? 0) + 1,
-            actorType: 'estimator',
-            actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
-            proposedTotalCents: quote.quotedTotalCents,
-            comment: parsed.data.note ?? 'Returned to subcontractor for renegotiation.',
-          });
+            await tx.insert(quoteRounds).values({
+              quoteId: quote.id,
+              roundNumber: (latest?.roundNumber ?? 0) + 1,
+              actorType: 'estimator',
+              actorUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+              proposedTotalCents: quote.quotedTotalCents,
+              comment: parsed.data.note ?? 'Returned to subcontractor for renegotiation.',
+            });
+          }
+        });
+      } catch (err) {
+        if (err instanceof QuoteRouteConflictError) {
+          return reply.status(err.statusCode).send({ error: err.errorCode, message: err.message });
         }
-      });
+        throw err;
+      }
 
       await writeAuditLog({
         actorUserId: request.actor.userId,

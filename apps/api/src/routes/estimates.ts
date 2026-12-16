@@ -108,7 +108,7 @@ function enrichDemoCompetingSubQuotes(
   }
 
   const matchingQuotes = demoStore.quotes.filter(
-    (q) => q.homeId === homeId && q.costCode === line.costCode
+    (q) => q.homeId === homeId && q.costCode === line.costCode && q.status !== 'superseded'
   );
   const enriched: EnrichedCompetingSubQuote[] = [];
   const seenSubIds = new Set<string>();
@@ -220,6 +220,7 @@ async function loadPostgresHomeEstimate(homeId: string) {
 
   const quotesByCode = new Map<string, EnrichedCompetingSubQuote[]>();
   for (const q of quoteRows) {
+    if (q.status === 'superseded') continue;
     const arr = quotesByCode.get(q.costCode) ?? [];
     arr.push(
       buildEnrichedQuoteItem({
