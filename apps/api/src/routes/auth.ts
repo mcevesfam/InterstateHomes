@@ -68,10 +68,24 @@ function getPublicAppUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function sanitizeReturnTo(raw?: string): string {
   if (!raw || typeof raw !== 'string') return '/';
   const trimmed = raw.trim();
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
+  if (
+    trimmed.startsWith('/') &&
+    !trimmed.startsWith('//') &&
+    !trimmed.includes('\\') &&
+    !/[\u0000-\u001F\u007F]/.test(trimmed)
+  ) {
     return trimmed;
   }
   return '/';
@@ -182,7 +196,7 @@ async function recordDeniedGoogleAccessRequest(params: {
 }): Promise<void> {
   if (isUsingDemoStore()) {
     const reqRecord = upsertDemoGoogleAccessRequest(params);
-    if ((reqRecord.status as string) === 'dismissed') {
+    if ((reqRecord.status as string) !== 'pending') {
       reqRecord.status = 'pending';
       reqRecord.reviewedByUserId = null;
       reqRecord.reviewedAt = null;
@@ -199,7 +213,7 @@ async function recordDeniedGoogleAccessRequest(params: {
     .limit(1);
 
   if (existing) {
-    const reopen = existing.status === 'rejected' || existing.status === 'dismissed';
+    const reopen = existing.status !== 'pending';
     await db
       .update(googleAccessRequests)
       .set({
@@ -279,7 +293,12 @@ async function processGoogleIdentityAuth(params: {
     }
 
     if (mode === 'reauth') {
-      if (!actorUserId || actorUserId !== user.id) {
+      const hasMatchingActiveSession =
+        Boolean(request.actor?.authenticated) &&
+        request.actor.userId === user.id &&
+        Boolean(request.sessionId);
+
+      if (!actorUserId || actorUserId !== user.id || !hasMatchingActiveSession) {
         await writeAuditLog({
           actorUserId: actorUserId ?? null,
           actorEmail: user.email,
@@ -293,16 +312,13 @@ async function processGoogleIdentityAuth(params: {
       }
 
       const rawToken = request.cookies?.[SESSION_COOKIE_NAME];
-      if (rawToken) {
-        const memSession = getDemoSessionByToken(rawToken);
-        if (memSession && memSession.userId === user.id && memSession.revokedAt === null) {
-          memSession.lastReauthAt = now;
-          memSession.lastActivityAt = now;
-        }
+      const memSession = rawToken ? getDemoSessionByToken(rawToken) : null;
+      if (!memSession || memSession.userId !== user.id || memSession.revokedAt !== null) {
+        return { ok: false, error: 'account_mismatch', email };
       }
-      if (request.actor) {
-        request.actor.lastReauthAt = now;
-      }
+      memSession.lastReauthAt = now;
+      memSession.lastActivityAt = now;
+      request.actor.lastReauthAt = now;
 
       await writeAuditLog({
         actorUserId: user.id,
@@ -413,7 +429,12 @@ async function processGoogleIdentityAuth(params: {
   }
 
   if (mode === 'reauth') {
-    if (!actorUserId || actorUserId !== user.id) {
+    const hasMatchingActiveSession =
+      Boolean(request.actor?.authenticated) &&
+      request.actor.userId === user.id &&
+      Boolean(request.sessionId);
+
+    if (!actorUserId || actorUserId !== user.id || !hasMatchingActiveSession || !request.sessionId) {
       await writeAuditLog({
         actorUserId: actorUserId ?? null,
         actorEmail: user.email,
@@ -426,15 +447,23 @@ async function processGoogleIdentityAuth(params: {
       return { ok: false, error: 'account_mismatch', email };
     }
 
-    if (request.sessionId) {
-      await db
-        .update(sessions)
-        .set({ lastReauthAt: new Date(now), lastActivityAt: new Date(now) })
-        .where(eq(sessions.id, request.sessionId));
+    const updatedSessions = await db
+      .update(sessions)
+      .set({ lastReauthAt: new Date(now), lastActivityAt: new Date(now) })
+      .where(
+        and(
+          eq(sessions.id, request.sessionId),
+          eq(sessions.userId, user.id),
+          isNull(sessions.revokedAt)
+        )
+      )
+      .returning({ id: sessions.id });
+
+    if (updatedSessions.length === 0) {
+      return { ok: false, error: 'account_mismatch', email };
     }
-    if (request.actor) {
-      request.actor.lastReauthAt = now;
-    }
+
+    request.actor.lastReauthAt = now;
 
     await writeAuditLog({
       actorUserId: user.id,
@@ -602,7 +631,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         title: 'Reset Your Password',
         eyebrow: 'Account Security',
         bodyHtml: `
-          <p style="margin:0 0 14px 0;">Hello ${user.fullName},</p>
+          <p style="margin:0 0 14px 0;">Hello ${escapeHtml(user.fullName)},</p>
           <p style="margin:0 0 18px 0;">We received a request to reset the password for your Interstate Homes account. Use the button below to choose a new password. This link expires in 30 minutes.</p>
           <p style="margin:0 0 20px 0;">
             <a href="${resetUrl}" style="display:inline-block;background-color:#0E1320;color:#FFFFFF;text-decoration:none;font-family:Montserrat,Arial,sans-serif;font-weight:700;font-size:14px;padding:12px 20px;">Reset Password</a>
@@ -655,7 +684,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       title: 'Reset Your Password',
       eyebrow: 'Account Security',
       bodyHtml: `
-        <p style="margin:0 0 14px 0;">Hello ${user.fullName},</p>
+        <p style="margin:0 0 14px 0;">Hello ${escapeHtml(user.fullName)},</p>
         <p style="margin:0 0 18px 0;">We received a request to reset the password for your Interstate Homes account. Use the button below to choose a new password. This link expires in 30 minutes.</p>
         <p style="margin:0 0 20px 0;">
           <a href="${resetUrl}" style="display:inline-block;background-color:#0E1320;color:#FFFFFF;text-decoration:none;font-family:Montserrat,Arial,sans-serif;font-weight:700;font-size:14px;padding:12px 20px;">Reset Password</a>
@@ -688,6 +717,15 @@ export async function registerAuthRoutes(app: FastifyInstance) {
   });
 
   app.post('/api/auth/reset-password', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    const resetLimitKey = `ip:${request.ip}`;
+    const resetLimit = checkAuthAttemptLimit('reset', resetLimitKey, 15);
+    if (!resetLimit.allowed) {
+      return reply.status(429).send({
+        error: 'RateLimitExceeded',
+        message: 'Too many password reset attempts. Try again later.',
+      });
+    }
+
     const parsed = resetPasswordSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
@@ -707,6 +745,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     if (isUsingDemoStore()) {
       const tokenRecord = getDemoPasswordResetTokenByHash(tokenHash);
       if (!tokenRecord || tokenRecord.usedAt !== null || tokenRecord.expiresAt <= now) {
+        recordFailedAuthAttempt('reset', resetLimitKey);
         return reply.status(400).send({
           error: 'InvalidOrExpiredToken',
           message: 'Password reset link is invalid or has expired.',
@@ -716,12 +755,14 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       const user = demoStore.users.find((u) => u.id === tokenRecord.userId);
       const authState = user ? await getOrInitDemoAuthState(user.id) : null;
       if (!user || !authState || authState.status !== 'active') {
+        recordFailedAuthAttempt('reset', resetLimitKey);
         return reply.status(400).send({
           error: 'InvalidOrExpiredToken',
           message: 'Password reset link is invalid or has expired.',
         });
       }
 
+      clearAuthAttempts('reset', resetLimitKey);
       authState.passwordHash = await hashPassword(parsed.data.newPassword);
       authState.mustChangePassword = false;
       authState.failedLoginAttempts = 0;
@@ -749,6 +790,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       .limit(1);
 
     if (!tokenRow || tokenRow.usedAt !== null || tokenRow.expiresAt.getTime() <= now) {
+      recordFailedAuthAttempt('reset', resetLimitKey);
       return reply.status(400).send({
         error: 'InvalidOrExpiredToken',
         message: 'Password reset link is invalid or has expired.',
@@ -762,6 +804,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       .limit(1);
 
     if (!user || user.status !== 'active') {
+      recordFailedAuthAttempt('reset', resetLimitKey);
       return reply.status(400).send({
         error: 'InvalidOrExpiredToken',
         message: 'Password reset link is invalid or has expired.',
@@ -771,7 +814,23 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     const newHash = await hashPassword(parsed.data.newPassword);
     const nowDate = new Date(now);
 
-    await db.transaction(async (tx) => {
+    const claimed = await db.transaction(async (tx) => {
+      const [claimRow] = await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: nowDate })
+        .where(
+          and(
+            eq(passwordResetTokens.id, tokenRow.id),
+            isNull(passwordResetTokens.usedAt),
+            sql`${passwordResetTokens.expiresAt} > ${nowDate}`
+          )
+        )
+        .returning({ id: passwordResetTokens.id });
+
+      if (!claimRow) {
+        return false;
+      }
+
       await tx
         .update(users)
         .set({
@@ -791,7 +850,19 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         .update(sessions)
         .set({ revokedAt: nowDate })
         .where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)));
+
+      return true;
     });
+
+    if (!claimed) {
+      recordFailedAuthAttempt('reset', resetLimitKey);
+      return reply.status(400).send({
+        error: 'InvalidOrExpiredToken',
+        message: 'Password reset link is invalid or has expired.',
+      });
+    }
+
+    clearAuthAttempts('reset', resetLimitKey);
 
     await writeAuditLog({
       actorUserId: user.id,
@@ -1664,12 +1735,16 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     clearGoogleStateCookie(reply, request);
 
     const statePayload = cookieToken ? verifySignedOAuthState(cookieToken) : null;
+    const stateBuf = statePayload ? Buffer.from(statePayload.state, 'utf8') : null;
+    const queryBuf =
+      typeof query.state === 'string' && query.state.length > 0
+        ? Buffer.from(query.state, 'utf8')
+        : null;
     const stateMatches =
-      Boolean(statePayload) &&
-      typeof query.state === 'string' &&
-      query.state.length > 0 &&
-      statePayload!.state.length === query.state.length &&
-      crypto.timingSafeEqual(Buffer.from(statePayload!.state), Buffer.from(query.state));
+      Boolean(stateBuf) &&
+      Boolean(queryBuf) &&
+      stateBuf!.length === queryBuf!.length &&
+      crypto.timingSafeEqual(stateBuf!, queryBuf!);
 
     if (!statePayload || !stateMatches) {
       return reply.status(302).redirect(`${publicAppUrl}/login?googleError=invalid_state`);

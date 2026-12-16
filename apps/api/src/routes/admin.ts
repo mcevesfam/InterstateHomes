@@ -23,6 +23,7 @@ import {
   googleAccessRequests,
   homes,
   jobCostBudgets,
+  passwordResetTokens,
   purchaseOrders,
   quotes,
   sessions,
@@ -815,6 +816,11 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           .where(eq(users.id, existing.id));
 
         await tx
+          .update(passwordResetTokens)
+          .set({ usedAt: now })
+          .where(and(eq(passwordResetTokens.userId, existing.id), isNull(passwordResetTokens.usedAt)));
+
+        await tx
           .update(sessions)
           .set({ revokedAt: now })
           .where(and(eq(sessions.userId, existing.id), isNull(sessions.revokedAt)));
@@ -875,6 +881,13 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       let enabledCount = 0;
       let createdCount = 0;
       let alreadyEnabledCount = 0;
+
+      if (createMissing && defaultRole === 'subcontractor' && !d.subCompanyId) {
+        return reply.status(400).send({
+          error: 'SubcontractorRequired',
+          message: 'A subcontractor company must be selected when creating subcontractor accounts.',
+        });
+      }
 
       if (isUsingDemoStore()) {
         const subId =
@@ -958,42 +971,44 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       const now = new Date();
-      for (const email of validEmails) {
-        const [existing] = await db
-          .select({ id: users.id, googleSsoEnabled: users.googleSsoEnabled })
-          .from(users)
-          .where(sql`lower(${users.email}) = ${email}`)
-          .limit(1);
+      await db.transaction(async (tx) => {
+        for (const email of validEmails) {
+          const [existing] = await tx
+            .select({ id: users.id, googleSsoEnabled: users.googleSsoEnabled })
+            .from(users)
+            .where(sql`lower(${users.email}) = ${email}`)
+            .limit(1);
 
-        if (existing) {
-          if (existing.googleSsoEnabled) {
-            alreadyEnabledCount += 1;
+          if (existing) {
+            if (existing.googleSsoEnabled) {
+              alreadyEnabledCount += 1;
+            } else {
+              await tx
+                .update(users)
+                .set({ googleSsoEnabled: true, updatedAt: now })
+                .where(eq(users.id, existing.id));
+              enabledCount += 1;
+            }
+          } else if (createMissing) {
+            await tx.insert(users).values({
+              email,
+              fullName: deriveFullNameFromEmail(email),
+              role: defaultRole,
+              subCompanyId: validSubId,
+              passwordHash: null,
+              mfaEnabled: false,
+              approvalLimitCents: null,
+              status: 'active',
+              googleSsoEnabled: true,
+              mustChangePassword: false,
+              failedLoginAttempts: 0,
+            });
+            createdCount += 1;
           } else {
-            await db
-              .update(users)
-              .set({ googleSsoEnabled: true, updatedAt: now })
-              .where(eq(users.id, existing.id));
-            enabledCount += 1;
+            skipped.push(email);
           }
-        } else if (createMissing) {
-          await db.insert(users).values({
-            email,
-            fullName: deriveFullNameFromEmail(email),
-            role: defaultRole,
-            subCompanyId: validSubId,
-            passwordHash: null,
-            mfaEnabled: false,
-            approvalLimitCents: null,
-            status: 'active',
-            googleSsoEnabled: true,
-            mustChangePassword: false,
-            failedLoginAttempts: 0,
-          });
-          createdCount += 1;
-        } else {
-          skipped.push(email);
         }
-      }
+      });
 
       await writeAuditLog({
         actorUserId: request.actor.userId,

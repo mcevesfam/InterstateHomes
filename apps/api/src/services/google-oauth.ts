@@ -88,7 +88,11 @@ function getOAuthStateKey(): Buffer {
 export function getGoogleOAuthConfig(overrideRedirectUri?: string): GoogleOAuthConfig {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() ?? '';
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() ?? '';
-  const defaultOrigin = (process.env.CORS_ORIGIN ?? 'http://localhost:3000').replace(/\/+$/, '');
+  const defaultOrigin = (
+    process.env.PUBLIC_APP_URL?.trim() ||
+    process.env.CORS_ORIGIN?.split(',')[0]?.trim() ||
+    'http://localhost:3000'
+  ).replace(/\/+$/, '');
   const redirectUri =
     overrideRedirectUri?.trim() ||
     process.env.GOOGLE_REDIRECT_URI?.trim() ||
@@ -164,13 +168,14 @@ export function verifySignedOAuthState(
   }
 
   try {
+    const ivBuf = Buffer.from(ivB64, 'base64url');
+    const tagBuf = Buffer.from(tagB64, 'base64url');
+    if (ivBuf.length !== 12 || tagBuf.length !== 16) {
+      return null;
+    }
     const key = getOAuthStateKey();
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      key,
-      Buffer.from(ivB64, 'base64url')
-    );
-    decipher.setAuthTag(Buffer.from(tagB64, 'base64url'));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, ivBuf);
+    decipher.setAuthTag(tagBuf);
     const decrypted = Buffer.concat([
       decipher.update(Buffer.from(dataB64, 'base64url')),
       decipher.final(),

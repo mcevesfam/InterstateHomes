@@ -91,6 +91,17 @@ function isPublicPath(url: string): boolean {
   return pathname === '/openapi.json' || pathname === '/docs' || pathname.startsWith('/docs/');
 }
 
+const PASSWORD_CHANGE_ALLOWED_PATHS = new Set<string>([
+  '/api/auth/me',
+  '/api/auth/change-password',
+  '/api/auth/logout',
+]);
+
+function isPasswordChangeAllowedPath(url: string): boolean {
+  const pathname = url.split('?')[0] ?? '/';
+  return PASSWORD_CHANGE_ALLOWED_PATHS.has(pathname);
+}
+
 // ---------------------------------------------------------------------------
 // Demo-mode in-memory session & auth state (mirrors Postgres users/sessions)
 // ---------------------------------------------------------------------------
@@ -668,6 +679,18 @@ export async function authenticateRequest(
       });
     }
 
+    if (
+      isPasswordChangeRequired(request.actor) &&
+      !publicRoute &&
+      !isPasswordChangeAllowedPath(request.url)
+    ) {
+      return reply.status(403).send({
+        error: 'PasswordChangeRequired',
+        message: 'You must change your temporary password before accessing this resource.',
+        mustChangePassword: true,
+      });
+    }
+
     await db
       .update(sessions)
       .set({ lastActivityAt: new Date() })
@@ -742,6 +765,18 @@ export async function authenticateRequest(
       mfaRequired: true,
       authenticated: false,
       mode: 'demo',
+    });
+  }
+
+  if (
+    isPasswordChangeRequired(request.actor) &&
+    !publicRoute &&
+    !isPasswordChangeAllowedPath(request.url)
+  ) {
+    return reply.status(403).send({
+      error: 'PasswordChangeRequired',
+      message: 'You must change your temporary password before accessing this resource.',
+      mustChangePassword: true,
     });
   }
 

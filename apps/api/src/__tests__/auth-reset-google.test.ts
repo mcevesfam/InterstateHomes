@@ -446,6 +446,23 @@ describe('Auth Password Reset & Google SSO Flows', () => {
     expect(meBeforeChange.statusCode).toBe(200);
     expect(meBeforeChange.json().user.mustChangePassword).toBe(true);
 
+    // Server-side enforcement: protected endpoints and MFA setup must reject while mustChangePassword is true
+    const blockedHomes = await app.inject({
+      method: 'GET',
+      url: '/api/homes',
+      headers: { cookie: `${SESSION_COOKIE_NAME}=${tempCookie}` },
+    });
+    expect(blockedHomes.statusCode).toBe(403);
+    expect(blockedHomes.json().error).toBe('PasswordChangeRequired');
+
+    const blockedMfaSetup = await app.inject({
+      method: 'POST',
+      url: '/api/auth/mfa/setup',
+      headers: { cookie: `${SESSION_COOKIE_NAME}=${tempCookie}` },
+    });
+    expect(blockedMfaSetup.statusCode).toBe(403);
+    expect(blockedMfaSetup.json().error).toBe('PasswordChangeRequired');
+
     // 6. /api/auth/change-password clears mustChangePassword: false
     const changeRes = await app.inject({
       method: 'POST',
@@ -457,6 +474,13 @@ describe('Auth Password Reset & Google SSO Flows', () => {
       },
     });
     expect(changeRes.statusCode).toBe(200);
+
+    const allowedHomes = await app.inject({
+      method: 'GET',
+      url: '/api/homes',
+      headers: { cookie: `${SESSION_COOKIE_NAME}=${tempCookie}` },
+    });
+    expect(allowedHomes.statusCode).toBe(200);
 
     const meAfterChange = await app.inject({
       method: 'GET',
@@ -754,6 +778,17 @@ describe('Auth Password Reset & Google SSO Flows', () => {
     });
     expect(freshSign.statusCode).toBe(200);
 
+    // Multi-byte UTF-8 state with same character count must redirect cleanly (never 500 RangeError)
+    const utf8Start = await startGoogleFlow(app);
+    const sameCharLenUtf8State = 'é'.repeat(utf8Start.state.length);
+    const utf8Cb = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=auth-code-utf8&state=${encodeURIComponent(sameCharLenUtf8State)}`,
+      headers: { cookie: `ih_google_oauth_state=${utf8Start.stateCookie}` },
+    });
+    expect(utf8Cb.statusCode).toBe(302);
+    expect(utf8Cb.headers.location).toBe('http://localhost:3000/login?googleError=invalid_state');
+
     await app.close();
   });
 
@@ -788,6 +823,15 @@ describe('Auth Password Reset & Google SSO Flows', () => {
     expect(reauthRes.statusCode).toBe(200);
     expect(reauthRes.json().authorized).toBe(true);
     expect(memSess.lastReauthAt).toBeGreaterThan(oldReauthAt);
+
+    // Demo reauth without active matching session must be rejected
+    const unauthReauthRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/google/demo-login',
+      payload: { email: 'amanda@interstatehomes.com', mode: 'reauth' },
+    });
+    expect(unauthReauthRes.statusCode).toBe(403);
+    expect(unauthReauthRes.json().error).toBe('account_mismatch');
 
     // 2. Denied user in Demo mode -> 403 + logs access request
     const deniedRes = await app.inject({

@@ -30,7 +30,11 @@ declare module 'fastify' {
 }
 
 export async function buildApp() {
-  const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
+  const app = Fastify({
+    logger: false,
+    bodyLimit: 10 * 1024 * 1024,
+    trustProxy: (_address: string, hop: number) => hop <= 1,
+  });
 
   for (const binaryMime of [
     'application/pdf',
