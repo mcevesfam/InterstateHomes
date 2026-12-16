@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   DEFAULT_SYSTEM_SETTINGS,
@@ -29,6 +29,7 @@ import {
   sessions,
   subCompanies,
   systemSettings,
+  userEmailAliases,
   users,
   warehouseRefreshRuns,
 } from '../db/schema/index.js';
@@ -89,6 +90,26 @@ const approveGoogleAccessRequestSchema = z
     subCompanyId: z.string().nullable().optional(),
   })
   .optional();
+
+const createUserAliasSchema = z.object({
+  email: z.string().trim().email().max(255),
+});
+
+async function isPgEmailInUse(db: ReturnType<typeof getDb>, emailNormalized: string): Promise<boolean> {
+  const [[primaryMatch], [aliasMatch]] = await Promise.all([
+    db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${emailNormalized}`)
+      .limit(1),
+    db
+      .select({ id: userEmailAliases.id })
+      .from(userEmailAliases)
+      .where(sql`lower(${userEmailAliases.email}) = ${emailNormalized}`)
+      .limit(1),
+  ]);
+  return Boolean(primaryMatch || aliasMatch);
+}
 
 const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -301,6 +322,9 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         const enriched = await Promise.all(
           demoStore.users.map(async (u) => {
             const authState = await getOrInitDemoAuthState(u.id);
+            const aliases = demoStore.userEmailAliases
+              .filter((a) => a.userId === u.id)
+              .map((a) => ({ id: a.id, email: a.email, createdAt: a.createdAt }));
             return {
               ...u,
               status: authState?.status ?? u.status,
@@ -310,6 +334,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
               googleLinked: Boolean(authState?.googleSub),
               mustChangePassword: Boolean(authState?.mustChangePassword),
               hasLocalPassword: Boolean(authState?.passwordHash),
+              emailAliases: aliases,
             };
           })
         );
@@ -317,26 +342,51 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       const db = getDb();
-      const rows = await db
-        .select({
-          id: users.id,
-          email: users.email,
-          fullName: users.fullName,
-          role: users.role,
-          subCompanyId: users.subCompanyId,
-          status: users.status,
-          passwordHash: users.passwordHash,
-          mfaEnabled: users.mfaEnabled,
-          mfaSecretEncrypted: users.mfaSecretEncrypted,
-          approvalLimitCents: users.approvalLimitCents,
-          failedLoginAttempts: users.failedLoginAttempts,
-          googleSub: users.googleSub,
-          googleSsoEnabled: users.googleSsoEnabled,
-          mustChangePassword: users.mustChangePassword,
-          lastLoginAt: users.lastLoginAt,
-        })
-        .from(users)
-        .orderBy(desc(users.createdAt));
+      const [rows, aliasRows] = await Promise.all([
+        db
+          .select({
+            id: users.id,
+            email: users.email,
+            fullName: users.fullName,
+            role: users.role,
+            subCompanyId: users.subCompanyId,
+            status: users.status,
+            passwordHash: users.passwordHash,
+            mfaEnabled: users.mfaEnabled,
+            mfaSecretEncrypted: users.mfaSecretEncrypted,
+            approvalLimitCents: users.approvalLimitCents,
+            failedLoginAttempts: users.failedLoginAttempts,
+            googleSub: users.googleSub,
+            googleSsoEnabled: users.googleSsoEnabled,
+            mustChangePassword: users.mustChangePassword,
+            lastLoginAt: users.lastLoginAt,
+          })
+          .from(users)
+          .orderBy(desc(users.createdAt)),
+        db
+          .select({
+            id: userEmailAliases.id,
+            userId: userEmailAliases.userId,
+            email: userEmailAliases.email,
+            createdAt: userEmailAliases.createdAt,
+          })
+          .from(userEmailAliases)
+          .orderBy(asc(userEmailAliases.createdAt)),
+      ]);
+
+      const aliasesByUserId = new Map<
+        string,
+        Array<{ id: string; email: string; createdAt: string }>
+      >();
+      for (const alias of aliasRows) {
+        const list = aliasesByUserId.get(alias.userId) ?? [];
+        list.push({
+          id: alias.id,
+          email: alias.email,
+          createdAt: alias.createdAt.toISOString(),
+        });
+        aliasesByUserId.set(alias.userId, list);
+      }
 
       return {
         users: rows.map((u) => ({
@@ -354,6 +404,7 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           mustChangePassword: Boolean(u.mustChangePassword),
           hasLocalPassword: Boolean(u.passwordHash),
           lastLoginAt: u.lastLoginAt ? u.lastLoginAt.toISOString() : null,
+          emailAliases: aliasesByUserId.get(u.id) ?? [],
         })),
       };
     }
@@ -398,10 +449,13 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         d.role === 'subcontractor' && d.subCompanyId ? d.subCompanyId : null;
 
       if (isUsingDemoStore()) {
-        if (demoStore.users.some((u) => u.email.toLowerCase() === emailNormalized)) {
+        if (
+          demoStore.users.some((u) => u.email.toLowerCase() === emailNormalized) ||
+          demoStore.userEmailAliases.some((a) => a.email.toLowerCase() === emailNormalized)
+        ) {
           return reply.status(409).send({
             error: 'DuplicateEmail',
-            message: `A user with email "${emailNormalized}" already exists.`,
+            message: `A user or alias with email "${emailNormalized}" already exists.`,
           });
         }
         const id = `usr-${Date.now().toString(36)}`;
@@ -453,15 +507,10 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       }
 
       const db = getDb();
-      const [existing] = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(sql`lower(${users.email}) = ${emailNormalized}`)
-        .limit(1);
-      if (existing) {
+      if (await isPgEmailInUse(db, emailNormalized)) {
         return reply.status(409).send({
           error: 'DuplicateEmail',
-          message: `A user with email "${emailNormalized}" already exists.`,
+          message: `A user or alias with email "${emailNormalized}" already exists.`,
         });
       }
 
@@ -524,9 +573,166 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           mustChangePassword: Boolean(inserted!.mustChangePassword),
           hasLocalPassword: Boolean(inserted!.passwordHash),
           lastLoginAt: null,
+          emailAliases: [],
         },
         ...(generatedPassword ? { temporaryPassword: generatedPassword } : {}),
       });
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/aliases',
+    {
+      preHandler: [requirePermission('users:manage')],
+      schema: { tags: ['Admin'], summary: 'Attach an additional login email alias to a user' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = createUserAliasSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const emailNormalized = parsed.data.email.trim().toLowerCase();
+
+      if (isUsingDemoStore()) {
+        const target = demoStore.users.find((u) => u.id === id);
+        if (!target) return reply.status(404).send({ error: 'UserNotFound' });
+
+        if (
+          demoStore.users.some((u) => u.email.toLowerCase() === emailNormalized) ||
+          demoStore.userEmailAliases.some((a) => a.email.toLowerCase() === emailNormalized)
+        ) {
+          return reply.status(409).send({
+            error: 'DuplicateEmail',
+            message: `Email "${emailNormalized}" is already assigned to an account.`,
+          });
+        }
+
+        const alias = {
+          id: `ual-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 4)}`,
+          userId: target.id,
+          email: emailNormalized,
+          googleSub: null,
+          createdByUserId: request.actor.userId,
+          createdAt: new Date().toISOString(),
+        };
+        demoStore.userEmailAliases.push(alias);
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'USER_ALIAS_ADDED',
+          entityType: 'user_email_alias',
+          entityId: alias.id,
+          ipAddress: request.ip,
+          afterValues: { targetUserId: target.id, targetEmail: target.email, aliasEmail: emailNormalized },
+        });
+
+        return reply.status(201).send({
+          alias: { id: alias.id, email: alias.email, createdAt: alias.createdAt },
+        });
+      }
+
+      if (!isValidUuid(id)) return reply.status(404).send({ error: 'UserNotFound' });
+      const db = getDb();
+      const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+      if (!target) return reply.status(404).send({ error: 'UserNotFound' });
+
+      if (await isPgEmailInUse(db, emailNormalized)) {
+        return reply.status(409).send({
+          error: 'DuplicateEmail',
+          message: `Email "${emailNormalized}" is already assigned to an account.`,
+        });
+      }
+
+      let insertedRow: typeof userEmailAliases.$inferSelect;
+      try {
+        const [row] = await db
+          .insert(userEmailAliases)
+          .values({
+            userId: target.id,
+            email: emailNormalized,
+            createdByUserId: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+          })
+          .returning();
+        insertedRow = row!;
+      } catch {
+        return reply.status(409).send({
+          error: 'DuplicateEmail',
+          message: `Email "${emailNormalized}" is already assigned to an account.`,
+        });
+      }
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'USER_ALIAS_ADDED',
+        entityType: 'user_email_alias',
+        entityId: insertedRow.id,
+        ipAddress: request.ip,
+        afterValues: { targetUserId: target.id, targetEmail: target.email, aliasEmail: emailNormalized },
+      });
+
+      return reply.status(201).send({
+        alias: {
+          id: insertedRow.id,
+          email: insertedRow.email,
+          createdAt: insertedRow.createdAt.toISOString(),
+        },
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/users/:id/aliases/:aliasId',
+    {
+      preHandler: [requirePermission('users:manage')],
+      schema: { tags: ['Admin'], summary: 'Remove a login email alias from a user' },
+    },
+    async (request, reply) => {
+      const { id, aliasId } = request.params as { id: string; aliasId: string };
+
+      if (isUsingDemoStore()) {
+        const idx = demoStore.userEmailAliases.findIndex(
+          (a) => a.id === aliasId && a.userId === id
+        );
+        if (idx === -1) return reply.status(404).send({ error: 'AliasNotFound' });
+        const [removed] = demoStore.userEmailAliases.splice(idx, 1);
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'USER_ALIAS_REMOVED',
+          entityType: 'user_email_alias',
+          entityId: aliasId,
+          ipAddress: request.ip,
+          beforeValues: { targetUserId: id, aliasEmail: removed!.email },
+        });
+
+        return { ok: true };
+      }
+
+      if (!isValidUuid(id) || !isValidUuid(aliasId)) {
+        return reply.status(404).send({ error: 'AliasNotFound' });
+      }
+      const db = getDb();
+      const [deleted] = await db
+        .delete(userEmailAliases)
+        .where(and(eq(userEmailAliases.id, aliasId), eq(userEmailAliases.userId, id)))
+        .returning();
+      if (!deleted) return reply.status(404).send({ error: 'AliasNotFound' });
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'USER_ALIAS_REMOVED',
+        entityType: 'user_email_alias',
+        entityId: aliasId,
+        ipAddress: request.ip,
+        beforeValues: { targetUserId: id, aliasEmail: deleted.email },
+      });
+
+      return { ok: true };
     }
   );
 
@@ -894,7 +1100,12 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           defaultRole === 'subcontractor' && d.subCompanyId ? d.subCompanyId : null;
 
         for (const email of validEmails) {
-          const existing = demoStore.users.find((u) => u.email.toLowerCase() === email);
+          const aliasMatch = demoStore.userEmailAliases.find(
+            (a) => a.email.toLowerCase() === email
+          );
+          const existing =
+            demoStore.users.find((u) => u.email.toLowerCase() === email) ??
+            (aliasMatch ? demoStore.users.find((u) => u.id === aliasMatch.userId) : undefined);
           if (existing) {
             const authState = (await getOrInitDemoAuthState(existing.id))!;
             if (authState.googleSsoEnabled) {
@@ -973,11 +1184,25 @@ export async function registerAdminRoutes(app: FastifyInstance) {
       const now = new Date();
       await db.transaction(async (tx) => {
         for (const email of validEmails) {
-          const [existing] = await tx
+          let [existing] = await tx
             .select({ id: users.id, googleSsoEnabled: users.googleSsoEnabled })
             .from(users)
             .where(sql`lower(${users.email}) = ${email}`)
             .limit(1);
+          if (!existing) {
+            const [aliasHit] = await tx
+              .select({ userId: userEmailAliases.userId })
+              .from(userEmailAliases)
+              .where(sql`lower(${userEmailAliases.email}) = ${email}`)
+              .limit(1);
+            if (aliasHit) {
+              [existing] = await tx
+                .select({ id: users.id, googleSsoEnabled: users.googleSsoEnabled })
+                .from(users)
+                .where(eq(users.id, aliasHit.userId))
+                .limit(1);
+            }
+          }
 
           if (existing) {
             if (existing.googleSsoEnabled) {
@@ -1089,7 +1314,12 @@ export async function registerAdminRoutes(app: FastifyInstance) {
         accessReq.reviewedAt = now;
 
         const emailNormalized = accessReq.email.trim().toLowerCase();
-        let targetUser = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+        const aliasHit = demoStore.userEmailAliases.find(
+          (a) => a.email.toLowerCase() === emailNormalized
+        );
+        let targetUser =
+          demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized) ??
+          (aliasHit ? demoStore.users.find((u) => u.id === aliasHit.userId) : undefined);
 
         if (targetUser) {
           const authState = (await getOrInitDemoAuthState(targetUser.id))!;
@@ -1228,11 +1458,25 @@ export async function registerAdminRoutes(app: FastifyInstance) {
           .where(eq(googleAccessRequests.id, accessReq.id))
           .returning();
 
-        const [existingUser] = await tx
+        let [existingUser] = await tx
           .select()
           .from(users)
           .where(sql`lower(${users.email}) = ${emailNormalized}`)
           .limit(1);
+        if (!existingUser) {
+          const [aliasHit] = await tx
+            .select({ userId: userEmailAliases.userId })
+            .from(userEmailAliases)
+            .where(sql`lower(${userEmailAliases.email}) = ${emailNormalized}`)
+            .limit(1);
+          if (aliasHit) {
+            [existingUser] = await tx
+              .select()
+              .from(users)
+              .where(eq(users.id, aliasHit.userId))
+              .limit(1);
+          }
+        }
 
         let userRow: typeof users.$inferSelect;
         if (existingUser) {

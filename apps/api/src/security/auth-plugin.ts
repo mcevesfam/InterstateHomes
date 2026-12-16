@@ -387,6 +387,7 @@ export function resetDemoAuthState(): void {
   pendingMfaSetupMap.clear();
   demoPasswordResetTokens.clear();
   demoGoogleAccessRequests.clear();
+  demoStore.userEmailAliases.splice(0, demoStore.userEmailAliases.length);
   cachedDefaultDemoPasswordHash = null;
 }
 

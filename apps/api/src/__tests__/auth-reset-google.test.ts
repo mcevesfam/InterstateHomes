@@ -1071,4 +1071,152 @@ describe('Auth Password Reset & Google SSO Flows', () => {
 
     await app.close();
   });
+
+  it('supports explicit per-user login aliases across password login, lockout sharing, forgot-password, Google SSO sub pinning, and removal', async () => {
+    const app = await buildApp();
+
+    // 1. Non-admin cannot add aliases (403); admin can add alias (201)
+    const nonAdminAlias = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/usr-chase/aliases',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: { email: 'chase.stratton@interstaterock.com' },
+    });
+    expect(nonAdminAlias.statusCode).toBe(403);
+
+    const addAliasRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/usr-chase/aliases',
+      headers: { 'x-demo-role': 'admin' },
+      payload: { email: 'Chase.Stratton@InterstateRock.com' },
+    });
+    expect(addAliasRes.statusCode).toBe(201);
+    const aliasId = addAliasRes.json().alias.id as string;
+    expect(addAliasRes.json().alias.email).toBe('chase.stratton@interstaterock.com');
+
+    // Duplicate email against existing primary OR existing alias returns 409 DuplicateEmail
+    const dupPrimary = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/usr-chase/aliases',
+      headers: { 'x-demo-role': 'admin' },
+      payload: { email: 'amanda@interstatehomes.com' },
+    });
+    expect(dupPrimary.statusCode).toBe(409);
+    expect(dupPrimary.json().error).toBe('DuplicateEmail');
+
+    const dupAlias = await app.inject({
+      method: 'POST',
+      url: '/api/admin/users/usr-amanda/aliases',
+      headers: { 'x-demo-role': 'admin' },
+      payload: { email: 'chase.stratton@interstaterock.com' },
+    });
+    expect(dupAlias.statusCode).toBe(409);
+    expect(dupAlias.json().error).toBe('DuplicateEmail');
+
+    // 2. Password login via alias authenticates into canonical Chase account
+    const aliasLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'chase.stratton@interstaterock.com', password: defaultPassword },
+    });
+    expect(aliasLogin.statusCode).toBe(200);
+    expect(aliasLogin.json().user.email).toBe('chase@interstatehomes.com');
+    expect(aliasLogin.json().user.role).toBe('admin');
+
+    const aliasCookie = extractCookieValue(aliasLogin.headers['set-cookie'], SESSION_COOKIE_NAME);
+    const meRes = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: `${SESSION_COOKIE_NAME}=${aliasCookie}` },
+    });
+    expect(meRes.statusCode).toBe(200);
+    expect(meRes.json().user.email).toBe('chase@interstatehomes.com');
+
+    // 3. Forgot-password via alias issues reset token for canonical Chase user
+    const forgotAliasRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/forgot-password',
+      payload: { email: 'chase.stratton@interstaterock.com' },
+    });
+    expect(forgotAliasRes.statusCode).toBe(200);
+    expect(demoPasswordResetTokens.size).toBe(1);
+
+    // 4. Google SSO via alias works once enabled on canonical user and pins googleSub per alias
+    enableGoogleOAuthEnv();
+    const chaseAuth = await getOrInitDemoAuthState('usr-chase');
+    chaseAuth!.googleSsoEnabled = true;
+    chaseAuth!.googleSub = 'sub-primary-chase-google';
+
+    const startAliasGoogle = await startGoogleFlow(app, { mode: 'login' });
+    setGoogleCodeExchangerForTests(async () => ({
+      sub: 'sub-interstaterock-chase-google',
+      email: 'chase.stratton@interstaterock.com',
+      emailVerified: true,
+      fullName: 'Chase Stratton',
+    }));
+    const cbAlias = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=alias-code&state=${encodeURIComponent(startAliasGoogle.state)}`,
+      headers: { cookie: `ih_google_oauth_state=${startAliasGoogle.stateCookie}` },
+    });
+    expect(cbAlias.statusCode).toBe(302);
+    expect(cbAlias.headers.location).toBe('http://localhost:3000/');
+
+    // Mismatched sub on alias fails with account_mismatch
+    const startMismatchGoogle = await startGoogleFlow(app, { mode: 'login' });
+    setGoogleCodeExchangerForTests(async () => ({
+      sub: 'sub-wrong-interstaterock-actor',
+      email: 'chase.stratton@interstaterock.com',
+      emailVerified: true,
+      fullName: 'Chase Stratton',
+    }));
+    const cbMismatch = await app.inject({
+      method: 'GET',
+      url: `/api/auth/google/callback?code=alias-bad&state=${encodeURIComponent(startMismatchGoogle.state)}`,
+      headers: { cookie: `ih_google_oauth_state=${startMismatchGoogle.stateCookie}` },
+    });
+    expect(cbMismatch.statusCode).toBe(302);
+    expect(parseQueryParam(cbMismatch.headers.location as string, 'googleError')).toBe(
+      'account_mismatch'
+    );
+
+    // 5. Failed login attempts lock across BOTH alias and primary
+    for (let i = 0; i < 3; i++) {
+      const badAlias = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { email: 'chase.stratton@interstaterock.com', password: 'WrongPassword123!' },
+      });
+      expect(badAlias.statusCode).toBe(401);
+    }
+    const badPrimary4 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'chase@interstatehomes.com', password: 'WrongPassword123!' },
+    });
+    expect(badPrimary4.statusCode).toBe(401);
+    const badPrimary5 = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'chase@interstatehomes.com', password: 'WrongPassword123!' },
+    });
+    expect(badPrimary5.statusCode).toBe(423);
+
+    // 6. Removing alias revokes login via that alias
+    const delAlias = await app.inject({
+      method: 'DELETE',
+      url: `/api/admin/users/usr-chase/aliases/${aliasId}`,
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(delAlias.statusCode).toBe(200);
+
+    const postDeleteLogin = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { email: 'chase.stratton@interstaterock.com', password: defaultPassword },
+    });
+    expect(postDeleteLogin.statusCode).toBe(401);
+
+    await app.close();
+  });
 });

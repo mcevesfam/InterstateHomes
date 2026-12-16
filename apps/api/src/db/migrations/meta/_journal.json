@@ -36,6 +36,13 @@
       "when": 1795570000000,
       "tag": "0004_password_reset_and_google_sso",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795580000000,
+      "tag": "0005_user_email_aliases",
+      "breakpoints": true
     }
   ]
 }

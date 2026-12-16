@@ -30,6 +30,12 @@ interface AuditRow {
   createdAt: string;
 }
 
+interface UserEmailAliasRow {
+  id: string;
+  email: string;
+  createdAt: string;
+}
+
 interface AdminUserRow {
   id: string;
   email: string;
@@ -45,6 +51,7 @@ interface AdminUserRow {
   googleLinked?: boolean;
   mustChangePassword?: boolean;
   hasLocalPassword?: boolean;
+  emailAliases?: UserEmailAliasRow[];
 }
 
 interface GoogleAccessRequestRow {
@@ -173,6 +180,11 @@ export default function AdminPage() {
   const [resettingPassword, setResettingPassword] = useState(false);
   const [tempPasswordModal, setTempPasswordModal] = useState<TempPasswordModalState | null>(null);
   const [copiedTempPassword, setCopiedTempPassword] = useState(false);
+
+  // Per-user login email alias editor
+  const [aliasEditUserId, setAliasEditUserId] = useState<string | null>(null);
+  const [aliasDraftEmail, setAliasDraftEmail] = useState('');
+  const [savingAlias, setSavingAlias] = useState(false);
 
   // Editable settings form
   const [editingSettings, setEditingSettings] = useState(false);
@@ -542,6 +554,61 @@ export default function AdminPage() {
       setNotice({
         type: 'err',
         text: err instanceof Error ? err.message : 'Failed to update user.',
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleAddAlias = async (u: AdminUserRow) => {
+    const emailClean = aliasDraftEmail.trim().toLowerCase();
+    if (!emailClean) return;
+    setSavingAlias(true);
+    setBusyUserId(u.id);
+    setNotice(null);
+    try {
+      await apiFetch<{ alias: UserEmailAliasRow }>(`/api/admin/users/${u.id}/aliases`, {
+        method: 'POST',
+        role,
+        subCompanyId,
+        body: JSON.stringify({ email: emailClean }),
+      });
+      setAliasEditUserId(null);
+      setAliasDraftEmail('');
+      setNotice({
+        type: 'ok',
+        text: `Added login alias ${emailClean} for ${u.fullName}.`,
+      });
+      await loadAll();
+    } catch (err: unknown) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to add login alias.',
+      });
+    } finally {
+      setSavingAlias(false);
+      setBusyUserId(null);
+    }
+  };
+
+  const handleRemoveAlias = async (u: AdminUserRow, alias: UserEmailAliasRow) => {
+    setBusyUserId(u.id);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/admin/users/${u.id}/aliases/${alias.id}`, {
+        method: 'DELETE',
+        role,
+        subCompanyId,
+      });
+      setNotice({
+        type: 'ok',
+        text: `Removed login alias ${alias.email} from ${u.fullName}.`,
+      });
+      await loadAll();
+    } catch (err: unknown) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to remove login alias.',
       });
     } finally {
       setBusyUserId(null);
@@ -988,6 +1055,73 @@ export default function AdminPage() {
                         {u.fullName}
                       </div>
                       <div className="text-[#5F5F5A] break-all">{u.email}</div>
+                      {(u.emailAliases?.length ?? 0) > 0 || aliasEditUserId === u.id ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {(u.emailAliases ?? []).map((alias) => (
+                            <span
+                              key={alias.id}
+                              className="inline-flex items-center gap-1 rounded bg-[#F4F4F1] border border-[#E3E3DE] px-1.5 py-0.5 text-[10px] text-[#3B3B38]"
+                            >
+                              <span className="break-all">{alias.email}</span>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                aria-label={`Remove alias ${alias.email}`}
+                                onClick={() => void handleRemoveAlias(u, alias)}
+                                className="text-[#5F5F5A] hover:text-[#991B1B] cursor-pointer disabled:opacity-50"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      {aliasEditUserId === u.id ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleAddAlias(u);
+                          }}
+                          className="mt-2 flex items-center gap-1.5"
+                        >
+                          <input
+                            type="email"
+                            required
+                            value={aliasDraftEmail}
+                            onChange={(e) => setAliasDraftEmail(e.target.value)}
+                            placeholder="alias@domain.com"
+                            className="flex-1 min-w-0 px-2 py-1 text-xs rounded border border-[#E3E3DE] bg-white"
+                          />
+                          <button
+                            type="submit"
+                            disabled={savingAlias}
+                            className="px-2.5 py-1 text-xs rounded bg-[#111111] text-white font-semibold disabled:opacity-50"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAliasEditUserId(null);
+                              setAliasDraftEmail('');
+                            }}
+                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] text-[#5F5F5A]"
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAliasEditUserId(u.id);
+                            setAliasDraftEmail('');
+                          }}
+                          className="mt-1 text-[11px] font-semibold text-[#8A5A00] hover:underline cursor-pointer"
+                        >
+                          + Add Login Alias
+                        </button>
+                      )}
                     </div>
                     <span
                       className={`shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
@@ -1098,13 +1232,13 @@ export default function AdminPage() {
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-[#E3E3DE] bg-[#F4F4F1] text-[10px] font-display uppercase text-[#5F5F5A]">
-                <th className="py-2.5 px-3">User</th>
-                <th className="py-2.5 px-2.5">Role</th>
-                <th className="py-2.5 px-2.5">Status</th>
-                <th className="py-2.5 px-2.5 whitespace-nowrap">Google SSO</th>
-                <th className="py-2.5 px-2.5">MFA</th>
-                <th className="py-2.5 px-2.5 whitespace-nowrap">Last Login</th>
-                <th className="py-2.5 px-3 text-right">Actions</th>
+                <th className="py-2.5 px-2.5">User</th>
+                <th className="py-2.5 px-2">Role</th>
+                <th className="py-2.5 px-2">Status</th>
+                <th className="py-2.5 px-2 whitespace-nowrap">Google SSO</th>
+                <th className="py-2.5 px-2">MFA</th>
+                <th className="py-2.5 px-2 whitespace-nowrap">Last Login</th>
+                <th className="py-2.5 px-2.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E3E3DE]">
@@ -1127,7 +1261,7 @@ export default function AdminPage() {
                   const googleEnabled = Boolean(u.googleSsoEnabled);
                   return (
                     <tr key={u.id} className="hover:bg-[#F4F4F1]/40">
-                      <td className="py-2.5 px-3 min-w-0">
+                      <td className="py-2.5 px-2.5 min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-[#111111]">{u.fullName}</span>
                           {u.mustChangePassword ? (
@@ -1142,8 +1276,74 @@ export default function AdminPage() {
                           ) : null}
                         </div>
                         <div className="text-[11px] text-[#5F5F5A] break-all">{u.email}</div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {(u.emailAliases ?? []).map((alias) => (
+                            <span
+                              key={alias.id}
+                              title="Login alias"
+                              className="inline-flex items-center gap-1 rounded bg-[#F4F4F1] border border-[#E3E3DE] px-1.5 py-0.5 text-[10px] text-[#3B3B38]"
+                            >
+                              <span className="break-all">{alias.email}</span>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                aria-label={`Remove alias ${alias.email}`}
+                                onClick={() => void handleRemoveAlias(u, alias)}
+                                className="text-[#5F5F5A] hover:text-[#991B1B] cursor-pointer disabled:opacity-50"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </span>
+                          ))}
+                          {aliasEditUserId === u.id ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleAddAlias(u);
+                              }}
+                              className="inline-flex items-center gap-1 mt-0.5"
+                            >
+                              <input
+                                type="email"
+                                required
+                                value={aliasDraftEmail}
+                                onChange={(e) => setAliasDraftEmail(e.target.value)}
+                                placeholder="alias@domain.com"
+                                className="w-40 px-1.5 py-0.5 text-[11px] rounded border border-[#E3E3DE] bg-white"
+                              />
+                              <button
+                                type="submit"
+                                disabled={savingAlias}
+                                className="px-1.5 py-0.5 text-[10px] rounded bg-[#111111] text-white font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Add
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAliasEditUserId(null);
+                                  setAliasDraftEmail('');
+                                }}
+                                className="px-1.5 py-0.5 text-[10px] rounded border border-[#E3E3DE] text-[#5F5F5A] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </form>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAliasEditUserId(u.id);
+                                setAliasDraftEmail('');
+                              }}
+                              className="text-[10px] font-semibold text-[#8A5A00] hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              + Alias
+                            </button>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-2.5 px-2.5">
+                      <td className="py-2.5 px-2">
                         <div>{ROLE_LABELS[u.role] ?? u.role}</div>
                         {u.approvalLimitCents !== null ? (
                           <div className="text-[11px] text-[#5F5F5A] tabular-nums whitespace-nowrap">
@@ -1151,7 +1351,7 @@ export default function AdminPage() {
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-2.5 px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
                         <span
                           className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
                             STATUS_BADGES[u.status] ?? STATUS_BADGES.active
@@ -1165,7 +1365,7 @@ export default function AdminPage() {
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-2.5 px-2.5 whitespace-nowrap">
+                      <td className="py-2.5 px-2 whitespace-nowrap">
                         <div className="flex items-center gap-1.5">
                           <span
                             className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
@@ -1205,16 +1405,16 @@ export default function AdminPage() {
                           </button>
                         </div>
                       </td>
-                      <td className="py-2.5 px-2.5 text-[#5F5F5A] whitespace-nowrap">
+                      <td className="py-2.5 px-2 text-[#5F5F5A] whitespace-nowrap">
                         {u.mfaEnabled ? 'Enabled' : 'Not set'}
                       </td>
                       <td
-                        className="py-2.5 px-2.5 text-[#5F5F5A] tabular-nums whitespace-nowrap"
+                        className="py-2.5 px-2 text-[#5F5F5A] tabular-nums whitespace-nowrap"
                         title={u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : undefined}
                       >
                         {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleDateString() : 'Never'}
                       </td>
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1">
                           {needsUnlock ? (
                             <button
@@ -1227,7 +1427,7 @@ export default function AdminPage() {
                                   `Unlocked ${u.email}.`
                                 )
                               }
-                              className="px-2 py-1 text-xs rounded bg-[#FCAE1A] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                              className="px-2 py-1 text-[11px] rounded bg-[#FCAE1A] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                             >
                               Unlock
                             </button>
@@ -1236,7 +1436,7 @@ export default function AdminPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => setConfirmResetUser(u)}
-                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            className="px-2 py-1 text-[11px] rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >
                             Reset Password
                           </button>
@@ -1250,7 +1450,7 @@ export default function AdminPage() {
                                 `${u.status === 'active' ? 'Disabled' : 'Activated'} ${u.email}.`
                               )
                             }
-                            className="px-2 py-1 text-xs rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                            className="px-2 py-1 text-[11px] rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                           >
                             {u.status === 'active' ? 'Disable' : 'Activate'}
                           </button>

@@ -3,9 +3,15 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { writeAuditLog } from '../security/audit.js';
-import { demoStore } from '../data/demo-store.js';
+import { demoStore, type DemoUser, type DemoUserEmailAlias } from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
-import { googleAccessRequests, passwordResetTokens, sessions, users } from '../db/schema/index.js';
+import {
+  googleAccessRequests,
+  passwordResetTokens,
+  sessions,
+  userEmailAliases,
+  users,
+} from '../db/schema/index.js';
 import {
   decryptSensitive,
   encryptSensitive,
@@ -189,6 +195,49 @@ type GoogleAuthOutcome =
       };
     };
 
+async function resolveDemoUserByEmailOrAlias(emailNormalized: string): Promise<{
+  user: DemoUser | null;
+  matchedAlias: DemoUserEmailAlias | null;
+}> {
+  const primary = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+  if (primary) return { user: primary, matchedAlias: null };
+
+  const alias = demoStore.userEmailAliases.find((a) => a.email.toLowerCase() === emailNormalized);
+  if (!alias) return { user: null, matchedAlias: null };
+
+  const user = demoStore.users.find((u) => u.id === alias.userId) ?? null;
+  return { user, matchedAlias: user ? alias : null };
+}
+
+async function resolvePgUserByEmailOrAlias(
+  db: ReturnType<typeof getDb>,
+  emailNormalized: string
+): Promise<{
+  user: typeof users.$inferSelect | null;
+  matchedAlias: typeof userEmailAliases.$inferSelect | null;
+}> {
+  const [primary] = await db
+    .select()
+    .from(users)
+    .where(sql`lower(${users.email}) = ${emailNormalized}`)
+    .limit(1);
+  if (primary) return { user: primary, matchedAlias: null };
+
+  const [aliasRow] = await db
+    .select()
+    .from(userEmailAliases)
+    .where(sql`lower(${userEmailAliases.email}) = ${emailNormalized}`)
+    .limit(1);
+  if (!aliasRow) return { user: null, matchedAlias: null };
+
+  const [userRow] = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, aliasRow.userId))
+    .limit(1);
+  return { user: userRow ?? null, matchedAlias: userRow ? aliasRow : null };
+}
+
 async function recordDeniedGoogleAccessRequest(params: {
   email: string;
   googleSub: string;
@@ -251,7 +300,7 @@ async function processGoogleIdentityAuth(params: {
   const now = Date.now();
 
   if (isUsingDemoStore()) {
-    const user = demoStore.users.find((u) => u.email.toLowerCase() === email);
+    const { user, matchedAlias } = await resolveDemoUserByEmailOrAlias(email);
     const authState = user ? await getOrInitDemoAuthState(user.id) : null;
     const status = authState?.status ?? user?.status;
     const googleSsoEnabled = Boolean(authState?.googleSsoEnabled);
@@ -270,26 +319,54 @@ async function processGoogleIdentityAuth(params: {
         entityType: 'user',
         entityId: user?.id ?? email,
         ipAddress: request.ip,
-        afterValues: { reason, mode },
+        afterValues: {
+          reason,
+          mode,
+          ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+        },
       });
       return { ok: false, error: 'not_authorized', email, reason };
     }
 
-    if (authState.googleSub && authState.googleSub !== identity.sub) {
-      await writeAuditLog({
-        actorUserId: user.id,
-        actorEmail: user.email,
-        action: 'auth.google_sub_mismatch',
-        entityType: 'user',
-        entityId: user.id,
-        ipAddress: request.ip,
-        afterValues: { mode },
-      });
-      return { ok: false, error: 'account_mismatch', email };
-    }
+    if (matchedAlias) {
+      if (matchedAlias.googleSub && matchedAlias.googleSub !== identity.sub) {
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: 'auth.google_sub_mismatch',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { mode, loginViaAlias: matchedAlias.email },
+        });
+        return { ok: false, error: 'account_mismatch', email };
+      }
+      if (!matchedAlias.googleSub) {
+        const subTaken = demoStore.userEmailAliases.some(
+          (a) => a.id !== matchedAlias.id && a.googleSub === identity.sub
+        );
+        if (subTaken) {
+          return { ok: false, error: 'account_mismatch', email };
+        }
+        matchedAlias.googleSub = identity.sub;
+      }
+    } else {
+      if (authState.googleSub && authState.googleSub !== identity.sub) {
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorEmail: user.email,
+          action: 'auth.google_sub_mismatch',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { mode },
+        });
+        return { ok: false, error: 'account_mismatch', email };
+      }
 
-    if (!authState.googleSub) {
-      authState.googleSub = identity.sub;
+      if (!authState.googleSub) {
+        authState.googleSub = identity.sub;
+      }
     }
 
     if (mode === 'reauth') {
@@ -358,7 +435,10 @@ async function processGoogleIdentityAuth(params: {
       entityType: 'user',
       entityId: user.id,
       ipAddress: request.ip,
-      afterValues: { mfaRequired },
+      afterValues: {
+        mfaRequired,
+        ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+      },
     });
 
     return {
@@ -383,11 +463,7 @@ async function processGoogleIdentityAuth(params: {
 
   // Postgres mode
   const db = getDb();
-  const [user] = await db
-    .select()
-    .from(users)
-    .where(sql`lower(${users.email}) = ${email}`)
-    .limit(1);
+  const { user, matchedAlias } = await resolvePgUserByEmailOrAlias(db, email);
 
   if (!user || !user.googleSsoEnabled || user.status !== 'active') {
     const reason = !user ? 'not_on_allowlist' : user.status !== 'active' ? 'inactive' : 'sso_disabled';
@@ -403,29 +479,62 @@ async function processGoogleIdentityAuth(params: {
       entityType: 'user',
       entityId: user?.id ?? email,
       ipAddress: request.ip,
-      afterValues: { reason, mode },
+      afterValues: {
+        reason,
+        mode,
+        ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+      },
     });
     return { ok: false, error: 'not_authorized', email, reason };
   }
 
-  if (user.googleSub && user.googleSub !== identity.sub) {
-    await writeAuditLog({
-      actorUserId: user.id,
-      actorEmail: user.email,
-      action: 'auth.google_sub_mismatch',
-      entityType: 'user',
-      entityId: user.id,
-      ipAddress: request.ip,
-      afterValues: { mode },
-    });
-    return { ok: false, error: 'account_mismatch', email };
-  }
+  if (matchedAlias) {
+    if (matchedAlias.googleSub && matchedAlias.googleSub !== identity.sub) {
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.google_sub_mismatch',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+        afterValues: { mode, loginViaAlias: matchedAlias.email },
+      });
+      return { ok: false, error: 'account_mismatch', email };
+    }
+    if (!matchedAlias.googleSub) {
+      try {
+        await db
+          .update(userEmailAliases)
+          .set({ googleSub: identity.sub })
+          .where(eq(userEmailAliases.id, matchedAlias.id));
+      } catch {
+        return { ok: false, error: 'account_mismatch', email };
+      }
+    }
+  } else {
+    if (user.googleSub && user.googleSub !== identity.sub) {
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.google_sub_mismatch',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+        afterValues: { mode },
+      });
+      return { ok: false, error: 'account_mismatch', email };
+    }
 
-  if (!user.googleSub) {
-    await db
-      .update(users)
-      .set({ googleSub: identity.sub, updatedAt: new Date(now) })
-      .where(eq(users.id, user.id));
+    if (!user.googleSub) {
+      try {
+        await db
+          .update(users)
+          .set({ googleSub: identity.sub, updatedAt: new Date(now) })
+          .where(eq(users.id, user.id));
+      } catch {
+        return { ok: false, error: 'account_mismatch', email };
+      }
+    }
   }
 
   if (mode === 'reauth') {
@@ -510,7 +619,10 @@ async function processGoogleIdentityAuth(params: {
     entityType: 'user',
     entityId: user.id,
     ipAddress: request.ip,
-    afterValues: { mfaRequired },
+    afterValues: {
+      mfaRequired,
+      ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+    },
   });
 
   return {
@@ -612,10 +724,19 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     const resetUrl = `${getPublicAppUrl()}/reset-password?token=${encodeURIComponent(rawToken)}`;
 
     if (isUsingDemoStore()) {
-      const user = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+      const { user, matchedAlias } = await resolveDemoUserByEmailOrAlias(emailNormalized);
       const authState = user ? await getOrInitDemoAuthState(user.id) : null;
       if (!user || !authState || authState.status !== 'active') {
         return reply.status(200).send(genericResponse);
+      }
+
+      const canonicalEmail = user.email.toLowerCase();
+      if (canonicalEmail !== emailNormalized) {
+        const canonicalLimit = checkAuthAttemptLimit('forgot', canonicalEmail, 5);
+        recordFailedAuthAttempt('forgot', canonicalEmail);
+        if (!canonicalLimit.allowed) {
+          return reply.status(200).send(genericResponse);
+        }
       }
 
       saveDemoPasswordResetToken({
@@ -642,7 +763,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       });
 
       await sendAndLogEmail({
-        to: user.email,
+        to: matchedAlias ? matchedAlias.email : user.email,
         subject: 'Interstate Homes — Password Reset Instructions',
         templateName: 'password_reset',
         html,
@@ -658,20 +779,26 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         entityType: 'user',
         entityId: user.id,
         ipAddress: request.ip,
+        afterValues: matchedAlias ? { requestedViaAlias: matchedAlias.email } : undefined,
       });
 
       return reply.status(200).send(genericResponse);
     }
 
     const db = getDb();
-    const [user] = await db
-      .select({ id: users.id, email: users.email, fullName: users.fullName, status: users.status })
-      .from(users)
-      .where(sql`lower(${users.email}) = ${emailNormalized}`)
-      .limit(1);
+    const { user, matchedAlias } = await resolvePgUserByEmailOrAlias(db, emailNormalized);
 
     if (!user || user.status !== 'active') {
       return reply.status(200).send(genericResponse);
+    }
+
+    const canonicalEmail = user.email.toLowerCase();
+    if (canonicalEmail !== emailNormalized) {
+      const canonicalLimit = checkAuthAttemptLimit('forgot', canonicalEmail, 5);
+      recordFailedAuthAttempt('forgot', canonicalEmail);
+      if (!canonicalLimit.allowed) {
+        return reply.status(200).send(genericResponse);
+      }
     }
 
     await db.insert(passwordResetTokens).values({
@@ -695,7 +822,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     });
 
     await sendAndLogEmail({
-      to: user.email,
+      to: matchedAlias ? matchedAlias.email : user.email,
       subject: 'Interstate Homes — Password Reset Instructions',
       templateName: 'password_reset',
       html,
@@ -711,6 +838,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       entityType: 'user',
       entityId: user.id,
       ipAddress: request.ip,
+      afterValues: matchedAlias ? { requestedViaAlias: matchedAlias.email } : undefined,
     });
 
     return reply.status(200).send(genericResponse);
@@ -887,7 +1015,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null;
 
     if (isUsingDemoStore()) {
-      const user = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+      const { user, matchedAlias } = await resolveDemoUserByEmailOrAlias(emailNormalized);
       if (!user) {
         await writeAuditLog({
           actorUserId: null,
@@ -910,7 +1038,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           entityType: 'user',
           entityId: user.id,
           ipAddress: request.ip,
-          afterValues: { reason: 'account_locked' },
+          afterValues: {
+            reason: 'account_locked',
+            ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+          },
         });
         return reply.status(423).send({
           error: 'AccountLocked',
@@ -925,7 +1056,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           entityType: 'user',
           entityId: user.id,
           ipAddress: request.ip,
-          afterValues: { reason: 'account_disabled' },
+          afterValues: {
+            reason: 'account_disabled',
+            ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+          },
         });
         return reply.status(403).send({ error: 'AccountDisabled', message: 'User account is disabled.' });
       }
@@ -960,6 +1094,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           afterValues: {
             failedLoginAttempts: authState.failedLoginAttempts,
             locked: nowLocked,
+            ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
           },
         });
         if (nowLocked) {
@@ -993,7 +1128,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         entityType: 'user',
         entityId: user.id,
         ipAddress: request.ip,
-        afterValues: { mfaRequired },
+        afterValues: {
+          mfaRequired,
+          ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+        },
       });
 
       return {
@@ -1016,11 +1154,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
     // Postgres mode
     const db = getDb();
-    const [user] = await db
-      .select()
-      .from(users)
-      .where(sql`lower(${users.email}) = ${emailNormalized}`)
-      .limit(1);
+    const { user, matchedAlias } = await resolvePgUserByEmailOrAlias(db, emailNormalized);
 
     if (!user || !user.passwordHash) {
       await writeAuditLog({
@@ -1043,7 +1177,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         entityType: 'user',
         entityId: user.id,
         ipAddress: request.ip,
-        afterValues: { reason: 'account_locked' },
+        afterValues: {
+          reason: 'account_locked',
+          ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+        },
       });
       return reply.status(423).send({
         error: 'AccountLocked',
@@ -1059,7 +1196,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         entityType: 'user',
         entityId: user.id,
         ipAddress: request.ip,
-        afterValues: { reason: 'account_disabled' },
+        afterValues: {
+          reason: 'account_disabled',
+          ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+        },
       });
       return reply.status(403).send({ error: 'AccountDisabled', message: 'User account is disabled.' });
     }
@@ -1090,7 +1230,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         entityType: 'user',
         entityId: user.id,
         ipAddress: request.ip,
-        afterValues: { failedLoginAttempts: nextAttempts, locked: nowLocked },
+        afterValues: {
+          failedLoginAttempts: nextAttempts,
+          locked: nowLocked,
+          ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+        },
       });
 
       if (nowLocked) {
@@ -1127,7 +1271,10 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       entityType: 'user',
       entityId: user.id,
       ipAddress: request.ip,
-      afterValues: { mfaRequired },
+      afterValues: {
+        mfaRequired,
+        ...(matchedAlias ? { loginViaAlias: matchedAlias.email } : {}),
+      },
     });
 
     return {

@@ -24,6 +24,15 @@ import {
 } from '@interstate/shared';
 import { mockBufferStore } from '../services/storage.js';
 
+export interface DemoUserEmailAlias {
+  id: string;
+  userId: string;
+  email: string;
+  googleSub: string | null;
+  createdByUserId: string | null;
+  createdAt: string;
+}
+
 export interface DemoUser {
   id: string;
   email: string;
@@ -694,6 +703,7 @@ const initialSubcontractors: DemoSubcontractor[] = [
 export interface DemoStore {
   settings: SystemSettingsConfig;
   users: DemoUser[];
+  userEmailAliases: DemoUserEmailAlias[];
   homes: DemoHome[];
   homePlanRevisions: DemoHomePlanRevision[];
   subcontractors: DemoSubcontractor[];
@@ -769,6 +779,7 @@ export const demoStore: DemoStore = {
       lastLoginAt: '2026-11-23T17:20:00Z',
     },
   ],
+  userEmailAliases: [],
   homes: initialHomes,
   homePlanRevisions: [
     {
