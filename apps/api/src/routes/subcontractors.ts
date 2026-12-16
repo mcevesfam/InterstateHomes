@@ -160,6 +160,14 @@ function mapComplianceDocs(rows: Array<typeof complianceDocuments.$inferSelect>)
   }));
 }
 
+function ensureDemoComplianceDocIds(subId: string, docs: ComplianceDocRecord[]): ComplianceDocRecord[] {
+  return docs.map((d, idx) => ({
+    ...d,
+    id: d.id ?? `doc-${subId}-${d.docType}-${idx}`,
+    fileName: d.fileName ?? `${d.docType}.pdf`,
+  }));
+}
+
 function enrichDemoComplianceDocs(subId: string, docs: ComplianceDocRecord[]): ComplianceDocRecord[] {
   return docs.map((d, idx) => {
     const fileSizeBytes = d.fileSizeBytes ?? 0;
@@ -957,8 +965,8 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
         const sub = demoStore.subcontractors.find((s) => s.id === id);
         if (!sub) return reply.status(404).send({ error: 'SubcontractorNotFound' });
 
-        // Ensure demo docs have deterministic IDs so review works on both initial & uploaded docs
-        sub.complianceDocs = enrichDemoComplianceDocs(sub.id, sub.complianceDocs);
+        // Ensure demo docs have deterministic IDs while preserving internal storageKey
+        sub.complianceDocs = ensureDemoComplianceDocIds(sub.id, sub.complianceDocs);
         const doc = sub.complianceDocs.find((d) => d.id === docId);
         if (!doc) return reply.status(404).send({ error: 'ComplianceDocNotFound' });
 
@@ -976,7 +984,7 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
           afterValues: { reviewStatus: nextStatus, subCompanyId: id, docType: doc.docType },
         });
 
-        return { document: doc };
+        return { document: enrichDemoComplianceDocs(sub.id, [doc])[0] };
       }
 
       if (!isValidUuid(id) || !isValidUuid(docId)) {
@@ -1018,17 +1026,7 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
       });
 
       return {
-        document: {
-          id: updated!.id,
-          docType: updated!.docType,
-          fileName: updated!.fileName,
-          reviewStatus: updated!.reviewStatus,
-          expiresAt: updated!.expiresAt ?? null,
-          limitAmountCents: updated!.limitAmountCents ?? null,
-          additionalInsured: updated!.additionalInsured ?? false,
-          licenseClassification: updated!.licenseClassification ?? null,
-          agreementVersion: updated!.agreementVersion ?? null,
-        },
+        document: mapComplianceDocs([updated!])[0],
       };
     }
   );

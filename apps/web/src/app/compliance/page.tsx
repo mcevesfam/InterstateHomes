@@ -10,12 +10,13 @@ import { useRole } from '@/lib/role-context';
 const MAX_COMPLIANCE_FILE_BYTES = 25 * 1024 * 1024;
 
 function inferComplianceMimeType(file: File): string {
-  if (file.type) return file.type.split(';')[0]?.trim().toLowerCase() ?? 'application/pdf';
+  if (file.type) return file.type.split(';')[0]?.trim().toLowerCase() ?? 'application/octet-stream';
   const lower = file.name.toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
-  return 'application/pdf';
+  return 'application/octet-stream';
 }
 
 function formatBytes(bytes?: number | null): string {
@@ -110,6 +111,8 @@ export default function CompliancePage() {
   const [previewDirectUrl, setPreviewDirectUrl] = useState<string | null>(null);
   const [previewContentType, setPreviewContentType] = useState<string>('application/pdf');
   const previewBlobRef = useRef<string | null>(null);
+  const previewRequestIdRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   usePageContext({
     section: 'Compliance',
@@ -151,6 +154,9 @@ export default function CompliancePage() {
   }, []);
 
   const closeQuickView = useCallback(() => {
+    previewRequestIdRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setPreviewDoc(null);
     setPreviewError(null);
     setPreviewLoading(false);
@@ -160,6 +166,9 @@ export default function CompliancePage() {
 
   useEffect(() => {
     return () => {
+      previewRequestIdRef.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
       if (previewBlobRef.current) {
         URL.revokeObjectURL(previewBlobRef.current);
         previewBlobRef.current = null;
@@ -180,6 +189,11 @@ export default function CompliancePage() {
 
   const openQuickView = async (sub: SubCompliance, doc: SubComplianceDoc) => {
     if (!doc.id) return;
+    const reqId = ++previewRequestIdRef.current;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
     revokePreviewBlob();
     setPreviewDoc({ sub, doc });
     setPreviewLoading(true);
@@ -196,27 +210,56 @@ export default function CompliancePage() {
       }>(`/api/subcontractors/${sub.id}/compliance-docs/${doc.id}/download`, {
         role,
         subCompanyId,
+        signal: controller.signal,
       });
+      if (reqId !== previewRequestIdRef.current || controller.signal.aborted) return;
+
       setPreviewDirectUrl(res.downloadUrl);
       setPreviewContentType(res.contentType || doc.contentType || 'application/pdf');
 
       try {
         const blobRes = await fetch(res.downloadUrl, {
           credentials: res.downloadUrl.startsWith('/') ? 'include' : 'omit',
+          signal: controller.signal,
         });
-        if (blobRes.ok) {
-          const blob = await blobRes.blob();
-          const objectUrl = URL.createObjectURL(blob);
-          previewBlobRef.current = objectUrl;
-          setPreviewBlobUrl(objectUrl);
+        if (reqId !== previewRequestIdRef.current || controller.signal.aborted) return;
+
+        if (!blobRes.ok) {
+          setPreviewDirectUrl(null);
+          setPreviewError(`Failed to load document file (HTTP ${blobRes.status}).`);
+          return;
         }
-      } catch {
-        // Fallback to signed direct URL in iframe/img + Open in New Tab
+        const blob = await blobRes.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        if (reqId !== previewRequestIdRef.current || controller.signal.aborted) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        previewBlobRef.current = objectUrl;
+        setPreviewBlobUrl(objectUrl);
+      } catch (fetchErr: unknown) {
+        if (
+          reqId !== previewRequestIdRef.current ||
+          controller.signal.aborted ||
+          (fetchErr instanceof DOMException && fetchErr.name === 'AbortError')
+        ) {
+          return;
+        }
+        // Fallback to signed direct URL in iframe/img + Open in New Tab if blob fetch hits cross-origin restriction
       }
     } catch (err: unknown) {
+      if (
+        reqId !== previewRequestIdRef.current ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       setPreviewError(err instanceof Error ? err.message : 'Unable to load compliance document preview.');
     } finally {
-      setPreviewLoading(false);
+      if (reqId === previewRequestIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
   };
 

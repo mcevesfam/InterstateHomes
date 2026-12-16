@@ -101,7 +101,11 @@ export async function registerStorageRoutes(app: FastifyInstance) {
         });
       }
 
-      const maxMb = Math.min(await getMaxPlanUploadMb(), MOCK_UPLOAD_CAP_MB);
+      const configuredMaxMb = Math.min(await getMaxPlanUploadMb(), MOCK_UPLOAD_CAP_MB);
+      const maxMb =
+        key.startsWith('compliance/') || key.includes('/quotes/')
+          ? Math.min(configuredMaxMb, 25)
+          : configuredMaxMb;
       try {
         validateUploadSize(request.body.length, maxMb);
       } catch (err) {

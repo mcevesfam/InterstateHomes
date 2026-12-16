@@ -1466,6 +1466,38 @@ describe('Option 1 LK 25 Alignment API & Security', () => {
     expect(bytesRes.headers['content-type']).toContain('application/pdf');
     expect(Buffer.compare(bytesRes.rawPayload, SAMPLE_PDF_BYTES)).toBe(0);
 
+    // 6. Approving/reviewing the document preserves storageKey, hasFile: true, and download access
+    const reviewRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/subcontractors/sub-red-cliffs/compliance-docs/${createdDoc.id}/review`,
+      headers: { 'x-demo-role': 'admin' },
+      payload: { reviewStatus: 'approved' },
+    });
+    expect(reviewRes.statusCode).toBe(200);
+    expect(reviewRes.json().document.hasFile).toBe(true);
+    expect(JSON.stringify(reviewRes.json().document)).not.toContain('storageKey');
+
+    const postReviewList = await app.inject({
+      method: 'GET',
+      url: '/api/subcontractors',
+      headers: { 'x-demo-role': 'admin' },
+    });
+    const postReviewSub = postReviewList.json().subcontractors.find(
+      (s: { id: string }) => s.id === 'sub-red-cliffs'
+    );
+    const postReviewDoc = postReviewSub.complianceDocs.find(
+      (d: { id: string }) => d.id === createdDoc.id
+    );
+    expect(postReviewDoc.hasFile).toBe(true);
+    expect(postReviewDoc.reviewStatus).toBe('approved');
+
+    const postReviewDl = await app.inject({
+      method: 'GET',
+      url: `/api/subcontractors/sub-red-cliffs/compliance-docs/${createdDoc.id}/download`,
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(postReviewDl.statusCode).toBe(200);
+
     await app.close();
   });
 });
