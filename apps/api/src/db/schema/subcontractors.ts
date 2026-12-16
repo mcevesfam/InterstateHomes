@@ -69,6 +69,8 @@ export const complianceDocuments = pgTable('compliance_documents', {
   docType: text('doc_type').notNull(), // coi_gl | auto_liability | workers_comp | w9 | utah_license | business_license | master_agreement
   storageKey: text('storage_key').notNull(),
   fileName: text('file_name').notNull(),
+  contentType: text('content_type').notNull().default('application/pdf'),
+  fileSizeBytes: bigint('file_size_bytes', { mode: 'number' }).notNull().default(0),
   carrier: text('carrier'),
   policyOrLicenseNumber: text('policy_or_license_number'),
   limitAmountCents: bigint('limit_amount_cents', { mode: 'number' }),

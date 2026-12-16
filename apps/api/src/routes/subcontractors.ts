@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
@@ -25,9 +26,33 @@ import {
   subdivisions,
   systemSettings,
 } from '../db/schema/index.js';
-import { isUsingDemoStore, requirePermission } from '../security/auth-plugin.js';
+import { isUsingDemoStore, requirePermission, type RequestActor } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
 import { encryptSensitive, maskTin } from '../security/crypto.js';
+import {
+  getPresignedDownloadUrl,
+  getPresignedUploadUrl,
+  hasValidStorageKeyPrefix,
+  isSafeStorageKey,
+  sanitizeFileName,
+  validateAllowedMimeType,
+  validateUploadSize,
+} from '../services/storage.js';
+
+const MAX_COMPLIANCE_DOC_MB = 25;
+
+function normalizeMimeType(raw: string): string {
+  return raw.split(';')[0]?.trim().toLowerCase() ?? '';
+}
+
+function canAccessSubComplianceFiles(actor: RequestActor, subId: string): boolean {
+  if (canAccess(actor.role, 'compliance:review')) return true;
+  return (
+    canAccess(actor.role, 'compliance:upload_own') &&
+    Boolean(actor.subCompanyId) &&
+    actor.subCompanyId === subId
+  );
+}
 
 const createPriceSheetSchema = z.object({
   subCompanyId: z.string().min(1),
@@ -59,10 +84,18 @@ const complianceDocTypeSchema = z.enum([
   'master_agreement',
 ]);
 
+const complianceUploadUrlSchema = z.object({
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().positive(),
+});
+
 const uploadComplianceDocSchema = z.object({
   docType: complianceDocTypeSchema,
   fileName: z.string().min(1).max(200),
-  storageKey: z.string().max(300).optional(),
+  storageKey: z.string().min(1).max(500).optional(),
+  contentType: z.string().min(1).max(120).optional(),
+  fileSizeBytes: z.number().int().nonnegative().optional(),
   carrier: z.string().max(150).optional(),
   policyOrLicenseNumber: z.string().max(100).optional(),
   limitAmountCents: z.number().int().nonnegative().nullable().optional(),
@@ -114,6 +147,11 @@ function mapComplianceDocs(rows: Array<typeof complianceDocuments.$inferSelect>)
     fileName: d.fileName,
     docType: d.docType as ComplianceDocType,
     reviewStatus: d.reviewStatus as 'pending' | 'approved' | 'rejected',
+    carrier: d.carrier ?? null,
+    policyOrLicenseNumber: d.policyOrLicenseNumber ?? null,
+    contentType: d.contentType ?? 'application/pdf',
+    fileSizeBytes: d.fileSizeBytes ?? 0,
+    hasFile: Boolean(d.storageKey && (d.fileSizeBytes ?? 0) > 0),
     expiresAt: d.expiresAt ?? null,
     limitAmountCents: d.limitAmountCents ?? null,
     additionalInsured: d.additionalInsured ?? false,
@@ -123,11 +161,25 @@ function mapComplianceDocs(rows: Array<typeof complianceDocuments.$inferSelect>)
 }
 
 function enrichDemoComplianceDocs(subId: string, docs: ComplianceDocRecord[]): ComplianceDocRecord[] {
-  return docs.map((d, idx) => ({
-    ...d,
-    id: d.id ?? `doc-${subId}-${d.docType}-${idx}`,
-    fileName: d.fileName ?? `${d.docType}.pdf`,
-  }));
+  return docs.map((d, idx) => {
+    const fileSizeBytes = d.fileSizeBytes ?? 0;
+    return {
+      id: d.id ?? `doc-${subId}-${d.docType}-${idx}`,
+      fileName: d.fileName ?? `${d.docType}.pdf`,
+      docType: d.docType,
+      reviewStatus: d.reviewStatus,
+      carrier: d.carrier ?? null,
+      policyOrLicenseNumber: d.policyOrLicenseNumber ?? null,
+      contentType: d.contentType ?? 'application/pdf',
+      fileSizeBytes,
+      hasFile: Boolean(d.storageKey && fileSizeBytes > 0),
+      expiresAt: d.expiresAt ?? null,
+      limitAmountCents: d.limitAmountCents ?? null,
+      additionalInsured: d.additionalInsured ?? false,
+      licenseClassification: d.licenseClassification ?? null,
+      agreementVersion: d.agreementVersion ?? null,
+    };
+  });
 }
 
 export async function registerSubcontractorRoutes(app: FastifyInstance) {
@@ -522,24 +574,87 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
     }
   );
 
-  // Compliance Document Upload (subcontractor for own company OR internal reviewer)
+  // Generate presigned upload URL for a subcontractor compliance document (PDF/PNG/JPEG/WebP, max 25 MB)
+  app.post(
+    '/api/subcontractors/:id/compliance-docs/upload-url',
+    {
+      schema: {
+        tags: ['Subcontractors'],
+        summary: 'Generate presigned upload URL for a compliance document file',
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      if (!canAccessSubComplianceFiles(request.actor, id)) {
+        return reply.status(403).send({
+          error: 'Forbidden',
+          message: 'Not authorized to upload compliance documents for this vendor.',
+        });
+      }
+
+      const parsed = complianceUploadUrlSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+
+      if (isUsingDemoStore()) {
+        const sub = demoStore.subcontractors.find((s) => s.id === id);
+        if (!sub) return reply.status(404).send({ error: 'SubcontractorNotFound' });
+      } else {
+        if (!isValidUuid(id)) {
+          return reply.status(404).send({ error: 'SubcontractorNotFound' });
+        }
+        const db = getDb();
+        const [sub] = await db
+          .select({ id: subCompanies.id })
+          .from(subCompanies)
+          .where(eq(subCompanies.id, id))
+          .limit(1);
+        if (!sub) return reply.status(404).send({ error: 'SubcontractorNotFound' });
+      }
+
+      const { fileName, contentType, fileSizeBytes } = parsed.data;
+      const normalizedContentType = normalizeMimeType(contentType);
+      if (!validateAllowedMimeType(normalizedContentType)) {
+        return reply.status(400).send({
+          error: 'UnsupportedMediaType',
+          message:
+            'Only PDF, PNG, JPEG, and WebP files are allowed (application/pdf, image/png, image/jpeg, image/webp).',
+        });
+      }
+
+      try {
+        validateUploadSize(fileSizeBytes, MAX_COMPLIANCE_DOC_MB);
+      } catch (err) {
+        return reply.status(413).send({
+          error: 'PayloadTooLarge',
+          message: err instanceof Error ? err.message : 'File exceeds maximum upload size.',
+        });
+      }
+
+      const sanitized = sanitizeFileName(fileName);
+      const storageKey = `compliance/${id}/${crypto.randomUUID()}-${sanitized}`;
+      const { url: uploadUrl, expiresIn } = await getPresignedUploadUrl(
+        storageKey,
+        normalizedContentType
+      );
+
+      return { uploadUrl, storageKey, expiresIn, maxUploadMb: MAX_COMPLIANCE_DOC_MB };
+    }
+  );
+
+  // Compliance Document Upload (subcontractor for own company OR admin reviewer)
   app.post(
     '/api/subcontractors/:id/compliance-docs',
     {
       schema: {
         tags: ['Subcontractors'],
-        summary: 'Upload compliance document metadata (W-9 TIN AES-256-GCM encrypted & masked)',
+        summary: 'Store compliance document file metadata (W-9 TIN AES-256-GCM encrypted & masked)',
       },
     },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const canReview = canAccess(request.actor.role, 'compliance:review');
-      const canUploadOwn =
-        canAccess(request.actor.role, 'compliance:upload_own') &&
-        Boolean(request.actor.subCompanyId) &&
-        request.actor.subCompanyId === id;
-
-      if (!canReview && !canUploadOwn) {
+      if (!canAccessSubComplianceFiles(request.actor, id)) {
         return reply.status(403).send({
           error: 'Forbidden',
           message: 'Not authorized to upload compliance documents for this vendor.',
@@ -551,10 +666,49 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
       }
       const d = parsed.data;
+
+      const hasUploadedFile = Boolean(d.storageKey?.trim());
+      let storageKey: string;
+      let normalizedContentType = 'application/pdf';
+      let fileSizeBytes = 0;
+
+      if (hasUploadedFile) {
+        storageKey = d.storageKey!.trim();
+        if (!hasValidStorageKeyPrefix(storageKey, `compliance/${id}/`)) {
+          return reply.status(400).send({
+            error: 'InvalidStorageKey',
+            message: 'Compliance document storageKey must live under this vendor prefix.',
+          });
+        }
+        normalizedContentType = normalizeMimeType(d.contentType ?? 'application/pdf');
+        if (!validateAllowedMimeType(normalizedContentType)) {
+          return reply.status(400).send({
+            error: 'UnsupportedMediaType',
+            message:
+              'Only PDF, PNG, JPEG, and WebP files are allowed (application/pdf, image/png, image/jpeg, image/webp).',
+          });
+        }
+        if (!d.fileSizeBytes || d.fileSizeBytes <= 0) {
+          return reply.status(400).send({
+            error: 'ValidationError',
+            message: 'Uploaded file size must be greater than zero bytes.',
+          });
+        }
+        try {
+          validateUploadSize(d.fileSizeBytes, MAX_COMPLIANCE_DOC_MB);
+        } catch (err) {
+          return reply.status(413).send({
+            error: 'PayloadTooLarge',
+            message: err instanceof Error ? err.message : 'File exceeds maximum upload size.',
+          });
+        }
+        fileSizeBytes = d.fileSizeBytes;
+      } else {
+        storageKey = `compliance/${id}/${d.docType}-${Date.now()}-${sanitizeFileName(d.fileName)}`;
+      }
+
       const w9MaskedInfo = d.docType === 'w9' && d.w9Tin ? maskTin(d.w9Tin) : null;
       const w9Encrypted = d.docType === 'w9' && d.w9Tin ? encryptSensitive(d.w9Tin) : null;
-      const storageKey =
-        d.storageKey?.trim() || `compliance/${id}/${d.docType}-${Date.now()}-${d.fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
       if (isUsingDemoStore()) {
         const sub = demoStore.subcontractors.find((s) => s.id === id);
@@ -563,9 +717,15 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
         const docId = `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         const newDoc: ComplianceDocRecord = {
           id: docId,
-          fileName: d.fileName,
+          fileName: d.fileName.trim(),
           docType: d.docType,
           reviewStatus: 'pending',
+          carrier: d.carrier ?? null,
+          policyOrLicenseNumber: d.policyOrLicenseNumber ?? null,
+          storageKey,
+          contentType: normalizedContentType,
+          fileSizeBytes,
+          hasFile: hasUploadedFile,
           expiresAt: d.expiresAt ?? null,
           limitAmountCents: d.limitAmountCents ?? null,
           additionalInsured: d.additionalInsured ?? false,
@@ -584,12 +744,19 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
           entityType: 'compliance_document',
           entityId: docId,
           ipAddress: request.ip,
-          afterValues: { subCompanyId: id, docType: d.docType, fileName: d.fileName },
+          afterValues: {
+            subCompanyId: id,
+            docType: d.docType,
+            fileName: newDoc.fileName,
+            hasFile: hasUploadedFile,
+            fileSizeBytes,
+          },
         });
 
+        const { storageKey: _omitStorageKey, ...publicDoc } = newDoc;
         return reply.status(201).send({
           document: {
-            ...newDoc,
+            ...publicDoc,
             ...(w9MaskedInfo ? { w9TinMasked: w9MaskedInfo.masked } : {}),
           },
         });
@@ -612,7 +779,9 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
           subCompanyId: id,
           docType: d.docType,
           storageKey,
-          fileName: d.fileName,
+          fileName: d.fileName.trim(),
+          contentType: normalizedContentType,
+          fileSizeBytes,
           carrier: d.carrier ?? null,
           policyOrLicenseNumber: d.policyOrLicenseNumber ?? null,
           limitAmountCents: d.limitAmountCents ?? null,
@@ -634,7 +803,13 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
         entityType: 'compliance_document',
         entityId: inserted!.id,
         ipAddress: request.ip,
-        afterValues: { subCompanyId: id, docType: d.docType, fileName: d.fileName },
+        afterValues: {
+          subCompanyId: id,
+          docType: d.docType,
+          fileName: inserted!.fileName,
+          hasFile: hasUploadedFile,
+          fileSizeBytes,
+        },
       });
 
       return reply.status(201).send({
@@ -642,6 +817,11 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
           id: inserted!.id,
           docType: inserted!.docType,
           fileName: inserted!.fileName,
+          carrier: inserted!.carrier ?? null,
+          policyOrLicenseNumber: inserted!.policyOrLicenseNumber ?? null,
+          contentType: inserted!.contentType,
+          fileSizeBytes: inserted!.fileSizeBytes,
+          hasFile: inserted!.fileSizeBytes > 0,
           reviewStatus: inserted!.reviewStatus,
           expiresAt: inserted!.expiresAt ?? null,
           limitAmountCents: inserted!.limitAmountCents ?? null,
@@ -651,6 +831,107 @@ export async function registerSubcontractorRoutes(app: FastifyInstance) {
           ...(inserted!.w9TinLast4 ? { w9TinMasked: `***-**-${inserted!.w9TinLast4}` } : {}),
         },
       });
+    }
+  );
+
+  // Private Compliance Document Download / Preview URL (Admin reviewer OR owning Subcontractor only)
+  app.get(
+    '/api/subcontractors/:id/compliance-docs/:docId/download',
+    {
+      schema: {
+        tags: ['Subcontractors'],
+        summary: 'Get a 5-minute presigned download/preview URL for a compliance document',
+      },
+    },
+    async (request, reply) => {
+      const { id, docId } = request.params as { id: string; docId: string };
+      if (!canAccessSubComplianceFiles(request.actor, id)) {
+        return reply.status(403).send({
+          error: 'Forbidden',
+          message: 'Not authorized to view or download compliance documents for this vendor.',
+        });
+      }
+
+      let foundDoc: {
+        id: string;
+        docType: string;
+        fileName: string;
+        contentType: string;
+        fileSizeBytes: number;
+        storageKey: string;
+      } | null = null;
+
+      if (isUsingDemoStore()) {
+        const sub = demoStore.subcontractors.find((s) => s.id === id);
+        if (!sub) return reply.status(404).send({ error: 'SubcontractorNotFound' });
+        const doc = enrichDemoComplianceDocs(id, sub.complianceDocs).find((d) => d.id === docId);
+        const rawDoc = sub.complianceDocs.find((d, idx) => (d.id ?? `doc-${id}-${d.docType}-${idx}`) === docId);
+        if (!doc || !rawDoc) {
+          return reply.status(404).send({ error: 'DocumentNotFound' });
+        }
+        foundDoc = {
+          id: doc.id!,
+          docType: doc.docType,
+          fileName: doc.fileName ?? `${doc.docType}.pdf`,
+          contentType: rawDoc.contentType ?? 'application/pdf',
+          fileSizeBytes: rawDoc.fileSizeBytes ?? 0,
+          storageKey: rawDoc.storageKey ?? '',
+        };
+      } else {
+        if (!isValidUuid(id)) return reply.status(404).send({ error: 'SubcontractorNotFound' });
+        if (!isValidUuid(docId)) return reply.status(404).send({ error: 'DocumentNotFound' });
+
+        const db = getDb();
+        const [[sub], [row]] = await Promise.all([
+          db.select({ id: subCompanies.id }).from(subCompanies).where(eq(subCompanies.id, id)).limit(1),
+          db
+            .select()
+            .from(complianceDocuments)
+            .where(and(eq(complianceDocuments.id, docId), eq(complianceDocuments.subCompanyId, id)))
+            .limit(1),
+        ]);
+        if (!sub) return reply.status(404).send({ error: 'SubcontractorNotFound' });
+        if (!row) return reply.status(404).send({ error: 'DocumentNotFound' });
+        foundDoc = {
+          id: row.id,
+          docType: row.docType,
+          fileName: row.fileName,
+          contentType: row.contentType ?? 'application/pdf',
+          fileSizeBytes: row.fileSizeBytes ?? 0,
+          storageKey: row.storageKey,
+        };
+      }
+
+      if (!foundDoc.storageKey || foundDoc.fileSizeBytes <= 0 || !isSafeStorageKey(foundDoc.storageKey)) {
+        return reply.status(404).send({
+          error: 'NoFileAttached',
+          message: 'This compliance record does not have an uploaded file attached yet.',
+        });
+      }
+
+      const { url: downloadUrl, expiresIn } = await getPresignedDownloadUrl(foundDoc.storageKey);
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'COMPLIANCE_DOC_DOWNLOADED',
+        entityType: 'compliance_document',
+        entityId: foundDoc.id,
+        ipAddress: request.ip,
+        afterValues: {
+          subCompanyId: id,
+          docType: foundDoc.docType,
+          fileName: foundDoc.fileName,
+        },
+      });
+
+      return {
+        downloadUrl,
+        expiresIn,
+        fileName: foundDoc.fileName,
+        contentType: foundDoc.contentType,
+        fileSizeBytes: foundDoc.fileSizeBytes,
+      };
     }
   );
 

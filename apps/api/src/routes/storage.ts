@@ -60,6 +60,7 @@ export async function registerStorageRoutes(app: FastifyInstance) {
         canAccess(request.actor.role, 'plans:intake') ||
         canAccess(request.actor.role, 'quotes:issue') ||
         canAccess(request.actor.role, 'quotes:respond_own') ||
+        canAccess(request.actor.role, 'compliance:review') ||
         canAccess(request.actor.role, 'compliance:upload_own');
       if (!canUpload) {
         return reply.status(403).send({ error: 'Forbidden' });

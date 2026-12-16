@@ -1314,4 +1314,158 @@ describe('Option 1 LK 25 Alignment API & Security', () => {
 
     await app.close();
   });
+
+  it('supports private compliance document upload-url, binary PUT, download URL, cross-sub/role isolation, and metadata-only 404 handling', async () => {
+    const app = await buildApp();
+
+    // 1. Seeded compliance docs without uploaded binary report hasFile: false and return 404 NoFileAttached on /download
+    const listRes = await app.inject({
+      method: 'GET',
+      url: '/api/subcontractors',
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(listRes.statusCode).toBe(200);
+    const hurricane = listRes.json().subcontractors.find(
+      (s: { id: string }) => s.id === 'sub-hurricane-plumbing'
+    );
+    expect(hurricane).toBeTruthy();
+    const seededDoc = hurricane.complianceDocs[0];
+    expect(seededDoc.hasFile).toBe(false);
+
+    const noFileRes = await app.inject({
+      method: 'GET',
+      url: `/api/subcontractors/sub-hurricane-plumbing/compliance-docs/${seededDoc.id}/download`,
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(noFileRes.statusCode).toBe(404);
+    expect(noFileRes.json().error).toBe('NoFileAttached');
+
+    // 2. Estimator / PM roles cannot request compliance upload-url or download (least privilege)
+    const estUpUrl = await app.inject({
+      method: 'POST',
+      url: '/api/subcontractors/sub-red-cliffs/compliance-docs/upload-url',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        fileName: 'COI-2027.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+      },
+    });
+    expect(estUpUrl.statusCode).toBe(403);
+
+    // 3. Cross-subcontractor cannot request upload-url for another vendor
+    const crossSubUpUrl = await app.inject({
+      method: 'POST',
+      url: '/api/subcontractors/sub-red-cliffs/compliance-docs/upload-url',
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-zion-electric' },
+      payload: {
+        fileName: 'COI-2027.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+      },
+    });
+    expect(crossSubUpUrl.statusCode).toBe(403);
+
+    // 4. Owning subcontractor requests upload-url -> uploads PDF bytes -> registers compliance doc
+    const upUrlRes = await app.inject({
+      method: 'POST',
+      url: '/api/subcontractors/sub-red-cliffs/compliance-docs/upload-url',
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-red-cliffs' },
+      payload: {
+        fileName: 'RedCliffs-COI-GL-2027.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+      },
+    });
+    expect(upUrlRes.statusCode).toBe(200);
+    const { uploadUrl, storageKey } = upUrlRes.json() as { uploadUrl: string; storageKey: string };
+    expect(storageKey.startsWith('compliance/sub-red-cliffs/')).toBe(true);
+
+    const putRes = await app.inject({
+      method: 'PUT',
+      url: uploadUrl,
+      headers: {
+        'x-demo-role': 'subcontractor',
+        'x-demo-sub-id': 'sub-red-cliffs',
+        'content-type': 'application/pdf',
+      },
+      payload: SAMPLE_PDF_BYTES,
+    });
+    expect(putRes.statusCode).toBe(200);
+
+    // Bad storageKey prefix must be rejected (400 InvalidStorageKey)
+    const badKeyRes = await app.inject({
+      method: 'POST',
+      url: '/api/subcontractors/sub-red-cliffs/compliance-docs',
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-red-cliffs' },
+      payload: {
+        docType: 'coi_gl',
+        fileName: 'RedCliffs-COI-GL-2027.pdf',
+        storageKey: 'compliance/sub-hurricane-plumbing/other.pdf',
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+        expiresAt: '2027-12-31',
+      },
+    });
+    expect(badKeyRes.statusCode).toBe(400);
+    expect(badKeyRes.json().error).toBe('InvalidStorageKey');
+
+    const regRes = await app.inject({
+      method: 'POST',
+      url: '/api/subcontractors/sub-red-cliffs/compliance-docs',
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-red-cliffs' },
+      payload: {
+        docType: 'coi_gl',
+        fileName: 'RedCliffs-COI-GL-2027.pdf',
+        storageKey,
+        contentType: 'application/pdf',
+        fileSizeBytes: SAMPLE_PDF_BYTES.length,
+        carrier: 'Travelers',
+        policyOrLicenseNumber: 'GL-2027-8891',
+        limitAmountCents: 100_000_000,
+        additionalInsured: true,
+        expiresAt: '2027-12-31',
+      },
+    });
+    expect(regRes.statusCode).toBe(201);
+    const createdDoc = regRes.json().document;
+    expect(createdDoc.hasFile).toBe(true);
+    expect(createdDoc.fileSizeBytes).toBe(SAMPLE_PDF_BYTES.length);
+    expect(JSON.stringify(createdDoc)).not.toContain('storageKey');
+
+    // 5. Estimator_approver and unrelated sub are blocked (403); admin + owning sub can download exact PDF bytes
+    const estDlRes = await app.inject({
+      method: 'GET',
+      url: `/api/subcontractors/sub-red-cliffs/compliance-docs/${createdDoc.id}/download`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+    });
+    expect(estDlRes.statusCode).toBe(403);
+
+    const otherSubDlRes = await app.inject({
+      method: 'GET',
+      url: `/api/subcontractors/sub-red-cliffs/compliance-docs/${createdDoc.id}/download`,
+      headers: { 'x-demo-role': 'subcontractor', 'x-demo-sub-id': 'sub-zion-electric' },
+    });
+    expect(otherSubDlRes.statusCode).toBe(403);
+
+    const adminDlRes = await app.inject({
+      method: 'GET',
+      url: `/api/subcontractors/sub-red-cliffs/compliance-docs/${createdDoc.id}/download`,
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(adminDlRes.statusCode).toBe(200);
+    const { downloadUrl } = adminDlRes.json() as { downloadUrl: string };
+    expect(downloadUrl.startsWith('/api/storage/mock-download')).toBe(true);
+
+    const bytesRes = await app.inject({
+      method: 'GET',
+      url: downloadUrl,
+      headers: { 'x-demo-role': 'admin' },
+    });
+    expect(bytesRes.statusCode).toBe(200);
+    expect(bytesRes.headers['content-type']).toContain('application/pdf');
+    expect(Buffer.compare(bytesRes.rawPayload, SAMPLE_PDF_BYTES)).toBe(0);
+
+    await app.close();
+  });
 });

@@ -62,6 +62,12 @@ export interface ComplianceDocRecord {
   fileName?: string;
   docType: ComplianceDocType;
   reviewStatus: 'pending' | 'approved' | 'rejected';
+  carrier?: string | null;
+  policyOrLicenseNumber?: string | null;
+  storageKey?: string | null;
+  contentType?: string | null;
+  fileSizeBytes?: number;
+  hasFile?: boolean;
   expiresAt?: string | null; // ISO date YYYY-MM-DD
   limitAmountCents?: number | null;
   additionalInsured?: boolean | null;

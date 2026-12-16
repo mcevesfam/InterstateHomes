@@ -1,15 +1,38 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Download, ExternalLink, Eye, FileText, Upload, X } from 'lucide-react';
 import { canAccess, type ComplianceDocType } from '@interstate/shared';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, formatCurrency, uploadFileToPresignedUrl } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
 import { useRole } from '@/lib/role-context';
+
+const MAX_COMPLIANCE_FILE_BYTES = 25 * 1024 * 1024;
+
+function inferComplianceMimeType(file: File): string {
+  if (file.type) return file.type.split(';')[0]?.trim().toLowerCase() ?? 'application/pdf';
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'application/pdf';
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 interface SubComplianceDoc {
   id?: string;
   docType: ComplianceDocType;
   fileName?: string;
+  carrier?: string | null;
+  policyOrLicenseNumber?: string | null;
+  contentType?: string | null;
+  fileSizeBytes?: number;
+  hasFile?: boolean;
   reviewStatus: 'pending' | 'approved' | 'rejected';
   expiresAt?: string | null;
   limitAmountCents?: number | null;
@@ -59,7 +82,9 @@ export default function CompliancePage() {
   const [showUploadForm, setShowUploadForm] = useState(false);
   const [targetSubId, setTargetSubId] = useState('');
   const [docType, setDocType] = useState<ComplianceDocType>('coi_gl');
-  const [fileName, setFileName] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const [carrier, setCarrier] = useState('');
   const [policyOrLicenseNumber, setPolicyOrLicenseNumber] = useState('');
   const [limitDollars, setLimitDollars] = useState('1000000');
@@ -73,7 +98,18 @@ export default function CompliancePage() {
   const [agreementVersion, setAgreementVersion] = useState('2026.1');
   const [entityType, setEntityType] = useState('LLC');
   const [w9Tin, setW9Tin] = useState('');
-  const [uploading, setUploading] = useState(false);
+  const [uploadStep, setUploadStep] = useState<'idle' | 'uploading' | 'saving'>('idle');
+  const uploading = uploadStep !== 'idle';
+
+  const [previewDoc, setPreviewDoc] = useState<{ sub: SubCompliance; doc: SubComplianceDoc } | null>(
+    null
+  );
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  const [previewDirectUrl, setPreviewDirectUrl] = useState<string | null>(null);
+  const [previewContentType, setPreviewContentType] = useState<string>('application/pdf');
+  const previewBlobRef = useRef<string | null>(null);
 
   usePageContext({
     section: 'Compliance',
@@ -106,6 +142,122 @@ export default function CompliancePage() {
     void load();
   }, [load]);
 
+  const revokePreviewBlob = useCallback(() => {
+    if (previewBlobRef.current) {
+      URL.revokeObjectURL(previewBlobRef.current);
+      previewBlobRef.current = null;
+    }
+    setPreviewBlobUrl(null);
+  }, []);
+
+  const closeQuickView = useCallback(() => {
+    setPreviewDoc(null);
+    setPreviewError(null);
+    setPreviewLoading(false);
+    setPreviewDirectUrl(null);
+    revokePreviewBlob();
+  }, [revokePreviewBlob]);
+
+  useEffect(() => {
+    return () => {
+      if (previewBlobRef.current) {
+        URL.revokeObjectURL(previewBlobRef.current);
+        previewBlobRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewDoc) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        closeQuickView();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewDoc, closeQuickView]);
+
+  const openQuickView = async (sub: SubCompliance, doc: SubComplianceDoc) => {
+    if (!doc.id) return;
+    revokePreviewBlob();
+    setPreviewDoc({ sub, doc });
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setPreviewDirectUrl(null);
+    setPreviewContentType(doc.contentType || 'application/pdf');
+
+    try {
+      const res = await apiFetch<{
+        downloadUrl: string;
+        fileName: string;
+        contentType: string;
+        fileSizeBytes: number;
+      }>(`/api/subcontractors/${sub.id}/compliance-docs/${doc.id}/download`, {
+        role,
+        subCompanyId,
+      });
+      setPreviewDirectUrl(res.downloadUrl);
+      setPreviewContentType(res.contentType || doc.contentType || 'application/pdf');
+
+      try {
+        const blobRes = await fetch(res.downloadUrl, {
+          credentials: res.downloadUrl.startsWith('/') ? 'include' : 'omit',
+        });
+        if (blobRes.ok) {
+          const blob = await blobRes.blob();
+          const objectUrl = URL.createObjectURL(blob);
+          previewBlobRef.current = objectUrl;
+          setPreviewBlobUrl(objectUrl);
+        }
+      } catch {
+        // Fallback to signed direct URL in iframe/img + Open in New Tab
+      }
+    } catch (err: unknown) {
+      setPreviewError(err instanceof Error ? err.message : 'Unable to load compliance document preview.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const openUploadFor = (subId: string, nextDocType: ComplianceDocType) => {
+    setTargetSubId(subId);
+    setDocType(nextDocType);
+    setShowUploadForm(true);
+    setTimeout(() => {
+      formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 30);
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const chosen = e.target.files?.[0] ?? null;
+    if (!chosen) {
+      setSelectedFile(null);
+      return;
+    }
+    const mime = inferComplianceMimeType(chosen);
+    if (!['application/pdf', 'image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+      setNotice({
+        type: 'err',
+        text: 'Only PDF, PNG, JPEG, and WebP compliance documents are supported.',
+      });
+      e.target.value = '';
+      setSelectedFile(null);
+      return;
+    }
+    if (chosen.size <= 0 || chosen.size > MAX_COMPLIANCE_FILE_BYTES) {
+      setNotice({
+        type: 'err',
+        text: 'Document must be non-empty and 25 MB or smaller.',
+      });
+      e.target.value = '';
+      setSelectedFile(null);
+      return;
+    }
+    setNotice(null);
+    setSelectedFile(chosen);
+  };
+
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     const resolvedSubId = role === 'subcontractor' ? (subs[0]?.id ?? subCompanyId) : targetSubId;
@@ -113,10 +265,20 @@ export default function CompliancePage() {
       setNotice({ type: 'err', text: 'Select a subcontractor or supplier first.' });
       return;
     }
+    if (!selectedFile) {
+      setNotice({
+        type: 'err',
+        text: 'Attach a PDF, PNG, JPEG, or WebP file before submitting.',
+      });
+      return;
+    }
 
+    const contentType = inferComplianceMimeType(selectedFile);
     const payload: Record<string, unknown> = {
       docType,
-      fileName: fileName.trim(),
+      fileName: selectedFile.name,
+      contentType,
+      fileSizeBytes: selectedFile.size,
     };
 
     if (docType === 'coi_gl' || docType === 'auto_liability' || docType === 'workers_comp') {
@@ -148,9 +310,32 @@ export default function CompliancePage() {
       if (w9Tin.trim()) payload.w9Tin = w9Tin.trim();
     }
 
-    setUploading(true);
+    setUploadStep('uploading');
     setNotice(null);
     try {
+      const presigned = await apiFetch<{ uploadUrl: string; storageKey: string }>(
+        `/api/subcontractors/${resolvedSubId}/compliance-docs/upload-url`,
+        {
+          method: 'POST',
+          role,
+          subCompanyId,
+          body: JSON.stringify({
+            fileName: selectedFile.name,
+            contentType,
+            fileSizeBytes: selectedFile.size,
+          }),
+        }
+      );
+
+      await uploadFileToPresignedUrl(presigned.uploadUrl, selectedFile, {
+        contentType,
+        role,
+        subCompanyId,
+      });
+
+      setUploadStep('saving');
+      payload.storageKey = presigned.storageKey;
+
       await apiFetch(`/api/subcontractors/${resolvedSubId}/compliance-docs`, {
         method: 'POST',
         role,
@@ -159,9 +344,10 @@ export default function CompliancePage() {
       });
       setNotice({
         type: 'ok',
-        text: `Uploaded ${DOC_TYPE_LABELS[docType]} (${fileName.trim()}).`,
+        text: `Uploaded ${DOC_TYPE_LABELS[docType]} (${selectedFile.name}).`,
       });
-      setFileName('');
+      setSelectedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
       setCarrier('');
       setPolicyOrLicenseNumber('');
       setW9Tin('');
@@ -173,7 +359,7 @@ export default function CompliancePage() {
         text: err instanceof Error ? err.message : 'Failed to upload compliance document.',
       });
     } finally {
-      setUploading(false);
+      setUploadStep('idle');
     }
   };
 
@@ -196,6 +382,11 @@ export default function CompliancePage() {
         type: 'ok',
         text: `Compliance document marked ${reviewStatus}.`,
       });
+      setPreviewDoc((prev) =>
+        prev && prev.sub.id === subId && prev.doc.id === docId
+          ? { ...prev, doc: { ...prev.doc, reviewStatus } }
+          : prev
+      );
       await load();
     } catch (err: unknown) {
       setNotice({
@@ -263,6 +454,7 @@ export default function CompliancePage() {
 
       {canUpload && showUploadForm ? (
         <form
+          ref={formRef}
           onSubmit={handleUpload}
           className="bg-white border border-[#E3E3DE] rounded-lg p-4 space-y-4 text-xs"
         >
@@ -305,17 +497,26 @@ export default function CompliancePage() {
               </select>
             </label>
 
-            <label className="space-y-1 block">
-              <span className="font-semibold text-[#3B3B38]">Document File Name *</span>
-              <input
-                type="text"
-                required
-                placeholder="e.g. 2026-COI-GL.pdf"
-                value={fileName}
-                onChange={(e) => setFileName(e.target.value)}
-                className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] bg-white rounded-md px-3 py-2"
-              />
-            </label>
+            <div className="space-y-1 block">
+              <span className="font-semibold text-[#3B3B38]">
+                Document File (PDF, PNG, JPEG, WebP) *
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  required
+                  accept="application/pdf,image/png,image/jpeg,image/webp,.pdf,.png,.jpg,.jpeg,.webp"
+                  onChange={handleFileChange}
+                  className="block w-full min-h-[44px] sm:min-h-[38px] text-xs text-[#3B3B38] border border-[#E3E3DE] bg-white rounded-md px-2.5 py-1.5 file:mr-2.5 file:py-1 file:px-2.5 file:rounded file:border-0 file:bg-[#F4F4F1] file:text-[#111111] file:font-semibold file:cursor-pointer"
+                />
+              </div>
+              {selectedFile ? (
+                <div className="text-[11px] text-[#166534] font-medium truncate">
+                  Ready: {selectedFile.name} ({formatBytes(selectedFile.size)})
+                </div>
+              ) : null}
+            </div>
 
             {(docType === 'coi_gl' || docType === 'auto_liability' || docType === 'workers_comp') ? (
               <label className="space-y-1 block">
@@ -459,7 +660,11 @@ export default function CompliancePage() {
               disabled={uploading}
               className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-4 py-2 rounded-md bg-[#FCAE1A] text-[#111111] font-display font-bold hover:bg-[#E59C12] disabled:opacity-50 cursor-pointer"
             >
-              {uploading ? 'Uploading…' : 'Submit Document'}
+              {uploadStep === 'uploading'
+                ? 'Uploading file…'
+                : uploadStep === 'saving'
+                  ? 'Saving record…'
+                  : 'Submit Document'}
             </button>
           </div>
         </form>
@@ -515,15 +720,32 @@ export default function CompliancePage() {
                   {sub.complianceDocs.map((doc, idx) => {
                     const docKey = `${sub.id}:${doc.id ?? idx}`;
                     const isBusy = reviewingDocKey === docKey;
+                    const canViewFiles =
+                      canReview ||
+                      (canAccess(role, 'compliance:upload_own') && sub.id === subCompanyId);
+                    const hasStoredFile = Boolean(doc.hasFile && doc.id);
+                    const docLabel = DOC_TYPE_LABELS[doc.docType] ?? doc.docType;
                     return (
                       <div
                         key={doc.id ?? idx}
                         className="border border-[#E3E3DE] rounded px-2.5 py-2 space-y-1.5 min-w-0"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
-                          <span className="text-xs font-semibold text-[#111111] break-words min-w-0">
-                            {DOC_TYPE_LABELS[doc.docType] ?? doc.docType}
-                          </span>
+                          {hasStoredFile && canViewFiles ? (
+                            <button
+                              type="button"
+                              onClick={() => void openQuickView(sub, doc)}
+                              className="inline-flex items-center gap-1 text-left text-xs font-semibold text-[#111111] hover:underline hover:text-[#8A5A00] break-words min-w-0 cursor-pointer"
+                              title={`Quick view ${doc.fileName ?? docLabel}`}
+                            >
+                              <Eye className="w-3.5 h-3.5 shrink-0 text-[#8A5A00]" />
+                              <span>{docLabel}</span>
+                            </button>
+                          ) : (
+                            <span className="text-xs font-semibold text-[#111111] break-words min-w-0">
+                              {docLabel}
+                            </span>
+                          )}
                           <span
                             className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize shrink-0 ${
                               REVIEW_BADGES[doc.reviewStatus] ?? REVIEW_BADGES.pending
@@ -534,15 +756,48 @@ export default function CompliancePage() {
                         </div>
 
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[#5F5F5A] min-w-0">
-                          <span className="truncate">{doc.fileName ?? 'Document'}</span>
+                          {hasStoredFile && canViewFiles ? (
+                            <button
+                              type="button"
+                              onClick={() => void openQuickView(sub, doc)}
+                              className="truncate text-left hover:underline hover:text-[#111111] cursor-pointer"
+                              title={`Open ${doc.fileName ?? 'Document'}`}
+                            >
+                              {doc.fileName ?? 'Document'}
+                            </button>
+                          ) : (
+                            <span className="truncate">
+                              {doc.fileName ?? 'Document'}
+                              {!hasStoredFile ? ' · No file' : ''}
+                            </span>
+                          )}
                           <span className="tabular-nums shrink-0 text-right">
                             {doc.expiresAt ?? doc.agreementVersion ?? 'On file'}
                           </span>
                         </div>
 
-                        {canReview && doc.id ? (
-                          <div className="flex gap-1.5 pt-1 border-t border-[#E3E3DE]">
-                            {doc.reviewStatus !== 'approved' ? (
+                        {(hasStoredFile && canViewFiles) || canUpload || (canReview && doc.id) ? (
+                          <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#E3E3DE]">
+                            {hasStoredFile && canViewFiles ? (
+                              <button
+                                type="button"
+                                onClick={() => void openQuickView(sub, doc)}
+                                className="flex-1 min-h-[44px] sm:min-h-[30px] inline-flex items-center justify-center gap-1 px-2 py-1 rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] text-[11px] font-semibold cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                View
+                              </button>
+                            ) : canUpload ? (
+                              <button
+                                type="button"
+                                onClick={() => openUploadFor(sub.id, doc.docType)}
+                                className="flex-1 min-h-[44px] sm:min-h-[30px] inline-flex items-center justify-center gap-1 px-2 py-1 rounded border border-[#E3E3DE] bg-white hover:bg-[#F4F4F1] text-[#111111] text-[11px] font-semibold cursor-pointer"
+                              >
+                                <Upload className="w-3 h-3" />
+                                Upload File
+                              </button>
+                            ) : null}
+                            {canReview && doc.id && doc.reviewStatus !== 'approved' ? (
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -552,7 +807,7 @@ export default function CompliancePage() {
                                 {isBusy ? 'Saving…' : 'Approve'}
                               </button>
                             ) : null}
-                            {doc.reviewStatus !== 'rejected' ? (
+                            {canReview && doc.id && doc.reviewStatus !== 'rejected' ? (
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -573,6 +828,166 @@ export default function CompliancePage() {
           ))}
         </div>
       )}
+
+      {/* Quick View Compliance Document Modal */}
+      {previewDoc ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-3 sm:p-6"
+          onClick={closeQuickView}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="compliance-preview-title"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl border border-[#E3E3DE] w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl"
+          >
+            <div className="bg-[#0E1320] text-white px-4 py-3 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#FCAE1A] shrink-0" />
+                  <h2
+                    id="compliance-preview-title"
+                    className="font-display font-bold text-sm sm:text-base leading-snug"
+                  >
+                    {DOC_TYPE_LABELS[previewDoc.doc.docType] ?? previewDoc.doc.docType}
+                  </h2>
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded-full capitalize ${
+                      REVIEW_BADGES[previewDoc.doc.reviewStatus] ?? REVIEW_BADGES.pending
+                    }`}
+                  >
+                    {previewDoc.doc.reviewStatus}
+                  </span>
+                </div>
+                <p className="text-xs text-[#C8C8C4] mt-0.5 break-all">
+                  {previewDoc.sub.legalName} · {previewDoc.doc.fileName ?? 'Document'}
+                  {previewDoc.doc.fileSizeBytes
+                    ? ` (${formatBytes(previewDoc.doc.fileSizeBytes)})`
+                    : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {previewDirectUrl ? (
+                  <>
+                    <a
+                      href={previewDirectUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-white/20 text-xs font-semibold text-white hover:bg-white/10"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Open Tab
+                    </a>
+                    <a
+                      href={previewBlobUrl ?? previewDirectUrl}
+                      download={previewDoc.doc.fileName ?? 'compliance-document'}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#FCAE1A] text-[#111111] text-xs font-display font-bold hover:bg-[#E59C12]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download
+                    </a>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  aria-label="Close document preview"
+                  onClick={closeQuickView}
+                  className="p-1.5 rounded text-[#C8C8C4] hover:text-white hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-[#F4F4F1] border-b border-[#E3E3DE] px-4 py-2 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-[#3B3B38]">
+              {previewDoc.doc.carrier ? (
+                <span>
+                  <strong className="text-[#111111]">Carrier:</strong> {previewDoc.doc.carrier}
+                </span>
+              ) : null}
+              {previewDoc.doc.policyOrLicenseNumber ? (
+                <span>
+                  <strong className="text-[#111111]">Policy / License #:</strong>{' '}
+                  <span className="font-mono">{previewDoc.doc.policyOrLicenseNumber}</span>
+                </span>
+              ) : null}
+              {previewDoc.doc.limitAmountCents !== null &&
+              previewDoc.doc.limitAmountCents !== undefined ? (
+                <span>
+                  <strong className="text-[#111111]">Limit:</strong>{' '}
+                  {formatCurrency(previewDoc.doc.limitAmountCents)}
+                </span>
+              ) : null}
+              <span>
+                <strong className="text-[#111111]">Expiration / Ver:</strong>{' '}
+                {previewDoc.doc.expiresAt ?? previewDoc.doc.agreementVersion ?? 'On file'}
+              </span>
+              {previewDoc.doc.docType === 'coi_gl' ? (
+                <span>
+                  <strong className="text-[#111111]">Additional Insured:</strong>{' '}
+                  {previewDoc.doc.additionalInsured ? 'Yes' : 'No'}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex-1 bg-[#F4F4F1] overflow-auto p-3 flex items-center justify-center min-h-[55vh]">
+              {previewLoading ? (
+                <div className="text-xs text-[#5F5F5A]">Loading private document preview…</div>
+              ) : previewError ? (
+                <div className="bg-[#FEF2F2] border border-[#FECACA] text-[#991B1B] rounded-md px-4 py-3 text-xs">
+                  {previewError}
+                </div>
+              ) : previewBlobUrl || previewDirectUrl ? (
+                previewContentType.startsWith('image/') ? (
+                  <img
+                    src={previewBlobUrl ?? previewDirectUrl!}
+                    alt={previewDoc.doc.fileName ?? 'Compliance Document'}
+                    className="max-h-[64vh] max-w-full object-contain rounded border border-[#E3E3DE] bg-white"
+                  />
+                ) : (
+                  <iframe
+                    src={previewBlobUrl ?? previewDirectUrl!}
+                    title={previewDoc.doc.fileName ?? 'Compliance Document'}
+                    className="w-full h-[64vh] rounded border border-[#E3E3DE] bg-white"
+                  />
+                )
+              ) : (
+                <div className="text-xs text-[#5F5F5A]">Preview unavailable.</div>
+              )}
+            </div>
+
+            {canReview && previewDoc.doc.id ? (
+              <div className="bg-white border-t border-[#E3E3DE] px-4 py-2.5 flex items-center justify-end gap-2">
+                {previewDoc.doc.reviewStatus !== 'approved' ? (
+                  <button
+                    type="button"
+                    disabled={reviewingDocKey === `${previewDoc.sub.id}:${previewDoc.doc.id}`}
+                    onClick={() =>
+                      void handleReview(previewDoc.sub.id, previewDoc.doc.id!, 'approved')
+                    }
+                    className="min-h-[38px] px-4 py-1.5 rounded-md bg-[#166534] text-white text-xs font-display font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    Approve Document
+                  </button>
+                ) : null}
+                {previewDoc.doc.reviewStatus !== 'rejected' ? (
+                  <button
+                    type="button"
+                    disabled={reviewingDocKey === `${previewDoc.sub.id}:${previewDoc.doc.id}`}
+                    onClick={() =>
+                      void handleReview(previewDoc.sub.id, previewDoc.doc.id!, 'rejected')
+                    }
+                    className="min-h-[38px] px-4 py-1.5 rounded-md border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B] text-xs font-display font-semibold disabled:opacity-50 cursor-pointer"
+                  >
+                    Reject Document
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
