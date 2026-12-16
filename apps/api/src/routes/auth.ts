@@ -1,13 +1,15 @@
-import type { FastifyInstance } from 'fastify';
-import { eq, sql } from 'drizzle-orm';
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { writeAuditLog } from '../security/audit.js';
 import { demoStore } from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
-import { sessions, users } from '../db/schema/index.js';
+import { googleAccessRequests, passwordResetTokens, sessions, users } from '../db/schema/index.js';
 import {
   decryptSensitive,
   encryptSensitive,
+  generateSessionToken,
   generateTotpSecret,
   hashPassword,
   hashToken,
@@ -25,17 +27,78 @@ import {
   clearStagedPendingMfaSecret,
   createSessionForUser,
   deleteDemoSession,
+  getDemoPasswordResetTokenByHash,
   getDemoSessionByToken,
   getMinPasswordLength,
   getOrInitDemoAuthState,
   getRuntimeMode,
   getSessionTimeoutMinutes,
   getStagedPendingMfaSecret,
+  invalidateUserDemoPasswordResetTokens,
+  isSecureRequest,
   isUsingDemoStore,
   recordFailedAuthAttempt,
+  revokeUserDemoSessions,
+  saveDemoPasswordResetToken,
   setSessionCookie,
   stagePendingMfaSecret,
+  upsertDemoGoogleAccessRequest,
 } from '../security/auth-plugin.js';
+import { sendAndLogEmail, wrapBrandedEmailHtml } from '../services/email.js';
+import {
+  GOOGLE_OAUTH_STATE_TTL_MS,
+  buildGoogleAuthorizationUrl,
+  createSignedOAuthState,
+  exchangeGoogleCodeForIdentity,
+  generatePkcePair,
+  isGoogleOAuthConfigured,
+  verifySignedOAuthState,
+  type GoogleIdentity,
+  type GoogleOAuthMode,
+} from '../services/google-oauth.js';
+
+const GOOGLE_OAUTH_STATE_COOKIE = 'ih_google_oauth_state';
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+
+function getPublicAppUrl(): string {
+  const raw =
+    process.env.PUBLIC_APP_URL?.trim() ||
+    process.env.CORS_ORIGIN?.split(',')[0]?.trim() ||
+    'http://localhost:3000';
+  return raw.replace(/\/+$/, '');
+}
+
+function sanitizeReturnTo(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.includes('\\')) {
+    return trimmed;
+  }
+  return '/';
+}
+
+function setGoogleStateCookie(
+  reply: FastifyReply,
+  encryptedState: string,
+  request: FastifyRequest
+): void {
+  reply.setCookie(GOOGLE_OAUTH_STATE_COOKIE, encryptedState, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isSecureRequest(request),
+    path: '/api/auth/google',
+    maxAge: Math.floor(GOOGLE_OAUTH_STATE_TTL_MS / 1000),
+  });
+}
+
+function clearGoogleStateCookie(reply: FastifyReply, request: FastifyRequest): void {
+  reply.clearCookie(GOOGLE_OAUTH_STATE_COOKIE, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isSecureRequest(request),
+    path: '/api/auth/google',
+  });
+}
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -60,9 +123,421 @@ const changePasswordSchema = z.object({
   newPassword: z.string().min(1).max(200),
 });
 
+const forgotPasswordSchema = z.object({
+  email: z.string().email().max(200),
+});
+
+const resetPasswordSchema = z.object({
+  token: z.string().min(1).max(500),
+  newPassword: z.string().min(1).max(200),
+});
+
+const demoGoogleLoginSchema = z.object({
+  email: z.string().email().max(200),
+  fullName: z.string().max(120).optional(),
+  mode: z.enum(['login', 'reauth']).optional(),
+  sub: z.string().max(255).optional(),
+});
+
+type GoogleAuthOutcome =
+  | {
+      ok: false;
+      error: 'not_authorized';
+      email: string;
+      reason: 'not_on_allowlist' | 'inactive' | 'sso_disabled';
+    }
+  | {
+      ok: false;
+      error: 'account_mismatch';
+      email: string;
+    }
+  | {
+      ok: true;
+      mode: 'reauth';
+      reauthenticatedAt: string;
+    }
+  | {
+      ok: true;
+      mode: 'login';
+      mfaRequired: boolean;
+      mustChangePassword: boolean;
+      user: {
+        id: string;
+        userId: string;
+        email: string;
+        fullName: string;
+        role: string;
+        subCompanyId: string | null;
+        mfaEnabled: boolean;
+        mustChangePassword: boolean;
+        googleSsoEnabled: boolean;
+        hasLocalPassword: boolean;
+      };
+    };
+
+async function recordDeniedGoogleAccessRequest(params: {
+  email: string;
+  googleSub: string;
+  fullName: string | null;
+}): Promise<void> {
+  if (isUsingDemoStore()) {
+    const reqRecord = upsertDemoGoogleAccessRequest(params);
+    if ((reqRecord.status as string) === 'dismissed') {
+      reqRecord.status = 'pending';
+      reqRecord.reviewedByUserId = null;
+      reqRecord.reviewedAt = null;
+    }
+    return;
+  }
+
+  const db = getDb();
+  const now = new Date();
+  const [existing] = await db
+    .select()
+    .from(googleAccessRequests)
+    .where(sql`lower(${googleAccessRequests.email}) = ${params.email}`)
+    .limit(1);
+
+  if (existing) {
+    const reopen = existing.status === 'rejected' || existing.status === 'dismissed';
+    await db
+      .update(googleAccessRequests)
+      .set({
+        attemptCount: sql`${googleAccessRequests.attemptCount} + 1`,
+        lastAttemptAt: now,
+        googleSub: params.googleSub || existing.googleSub,
+        fullName: params.fullName || existing.fullName,
+        ...(reopen ? { status: 'pending', reviewedByUserId: null, reviewedAt: null } : {}),
+      })
+      .where(eq(googleAccessRequests.id, existing.id));
+    return;
+  }
+
+  await db.insert(googleAccessRequests).values({
+    email: params.email,
+    googleSub: params.googleSub,
+    fullName: params.fullName,
+    status: 'pending',
+    attemptCount: 1,
+    lastAttemptAt: now,
+  });
+}
+
+async function processGoogleIdentityAuth(params: {
+  identity: GoogleIdentity;
+  mode: GoogleOAuthMode;
+  actorUserId?: string;
+  request: FastifyRequest;
+  reply: FastifyReply;
+}): Promise<GoogleAuthOutcome> {
+  const { identity, mode, actorUserId, request, reply } = params;
+  const email = identity.email.trim().toLowerCase();
+  const userAgent =
+    typeof request.headers['user-agent'] === 'string' ? request.headers['user-agent'] : null;
+  const now = Date.now();
+
+  if (isUsingDemoStore()) {
+    const user = demoStore.users.find((u) => u.email.toLowerCase() === email);
+    const authState = user ? await getOrInitDemoAuthState(user.id) : null;
+    const status = authState?.status ?? user?.status;
+    const googleSsoEnabled = Boolean(authState?.googleSsoEnabled);
+
+    if (!user || !authState || !googleSsoEnabled || status !== 'active') {
+      const reason = !user ? 'not_on_allowlist' : status !== 'active' ? 'inactive' : 'sso_disabled';
+      await recordDeniedGoogleAccessRequest({
+        email,
+        googleSub: identity.sub,
+        fullName: identity.fullName,
+      });
+      await writeAuditLog({
+        actorUserId: user?.id ?? null,
+        actorEmail: email,
+        action: 'auth.google_login_denied',
+        entityType: 'user',
+        entityId: user?.id ?? email,
+        ipAddress: request.ip,
+        afterValues: { reason, mode },
+      });
+      return { ok: false, error: 'not_authorized', email, reason };
+    }
+
+    if (authState.googleSub && authState.googleSub !== identity.sub) {
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.google_sub_mismatch',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+        afterValues: { mode },
+      });
+      return { ok: false, error: 'account_mismatch', email };
+    }
+
+    if (!authState.googleSub) {
+      authState.googleSub = identity.sub;
+    }
+
+    if (mode === 'reauth') {
+      if (!actorUserId || actorUserId !== user.id) {
+        await writeAuditLog({
+          actorUserId: actorUserId ?? null,
+          actorEmail: user.email,
+          action: 'auth.google_sub_mismatch',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { mode: 'reauth', expectedUserId: actorUserId ?? null },
+        });
+        return { ok: false, error: 'account_mismatch', email };
+      }
+
+      const rawToken = request.cookies?.[SESSION_COOKIE_NAME];
+      if (rawToken) {
+        const memSession = getDemoSessionByToken(rawToken);
+        if (memSession && memSession.userId === user.id && memSession.revokedAt === null) {
+          memSession.lastReauthAt = now;
+          memSession.lastActivityAt = now;
+        }
+      }
+      if (request.actor) {
+        request.actor.lastReauthAt = now;
+      }
+
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'AUTH_REAUTH_VERIFIED',
+        entityType: 'session',
+        entityId: request.sessionId ?? user.id,
+        ipAddress: request.ip,
+        afterValues: { provider: 'google' },
+      });
+
+      return {
+        ok: true,
+        mode: 'reauth',
+        reauthenticatedAt: new Date(now).toISOString(),
+      };
+    }
+
+    authState.failedLoginAttempts = 0;
+    user.lastLoginAt = new Date(now).toISOString();
+    const mfaRequired = Boolean(authState.mfaEnabled && authState.mfaSecretEncrypted);
+    const mustChangePassword = Boolean(authState.mustChangePassword);
+    const hasLocalPassword = Boolean(authState.passwordHash);
+
+    const { rawToken } = await createSessionForUser({
+      userId: user.id,
+      mfaPending: mfaRequired,
+      ipAddress: request.ip,
+      userAgent,
+    });
+    setSessionCookie(reply, rawToken, request);
+
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.google_login_success',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: request.ip,
+      afterValues: { mfaRequired },
+    });
+
+    return {
+      ok: true,
+      mode: 'login',
+      mfaRequired,
+      mustChangePassword,
+      user: {
+        id: user.id,
+        userId: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        role: user.role,
+        subCompanyId: user.subCompanyId,
+        mfaEnabled: mfaRequired,
+        mustChangePassword,
+        googleSsoEnabled: true,
+        hasLocalPassword,
+      },
+    };
+  }
+
+  // Postgres mode
+  const db = getDb();
+  const [user] = await db
+    .select()
+    .from(users)
+    .where(sql`lower(${users.email}) = ${email}`)
+    .limit(1);
+
+  if (!user || !user.googleSsoEnabled || user.status !== 'active') {
+    const reason = !user ? 'not_on_allowlist' : user.status !== 'active' ? 'inactive' : 'sso_disabled';
+    await recordDeniedGoogleAccessRequest({
+      email,
+      googleSub: identity.sub,
+      fullName: identity.fullName,
+    });
+    await writeAuditLog({
+      actorUserId: user?.id ?? null,
+      actorEmail: email,
+      action: 'auth.google_login_denied',
+      entityType: 'user',
+      entityId: user?.id ?? email,
+      ipAddress: request.ip,
+      afterValues: { reason, mode },
+    });
+    return { ok: false, error: 'not_authorized', email, reason };
+  }
+
+  if (user.googleSub && user.googleSub !== identity.sub) {
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.google_sub_mismatch',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: request.ip,
+      afterValues: { mode },
+    });
+    return { ok: false, error: 'account_mismatch', email };
+  }
+
+  if (!user.googleSub) {
+    await db
+      .update(users)
+      .set({ googleSub: identity.sub, updatedAt: new Date(now) })
+      .where(eq(users.id, user.id));
+  }
+
+  if (mode === 'reauth') {
+    if (!actorUserId || actorUserId !== user.id) {
+      await writeAuditLog({
+        actorUserId: actorUserId ?? null,
+        actorEmail: user.email,
+        action: 'auth.google_sub_mismatch',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+        afterValues: { mode: 'reauth', expectedUserId: actorUserId ?? null },
+      });
+      return { ok: false, error: 'account_mismatch', email };
+    }
+
+    if (request.sessionId) {
+      await db
+        .update(sessions)
+        .set({ lastReauthAt: new Date(now), lastActivityAt: new Date(now) })
+        .where(eq(sessions.id, request.sessionId));
+    }
+    if (request.actor) {
+      request.actor.lastReauthAt = now;
+    }
+
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'AUTH_REAUTH_VERIFIED',
+      entityType: 'session',
+      entityId: request.sessionId ?? user.id,
+      ipAddress: request.ip,
+      afterValues: { provider: 'google' },
+    });
+
+    return {
+      ok: true,
+      mode: 'reauth',
+      reauthenticatedAt: new Date(now).toISOString(),
+    };
+  }
+
+  await db
+    .update(users)
+    .set({
+      failedLoginAttempts: 0,
+      lastLoginAt: new Date(now),
+      updatedAt: new Date(now),
+    })
+    .where(eq(users.id, user.id));
+
+  const mfaRequired = Boolean(user.mfaEnabled && user.mfaSecretEncrypted);
+  const mustChangePassword = Boolean(user.mustChangePassword);
+  const hasLocalPassword = Boolean(user.passwordHash);
+
+  const { rawToken } = await createSessionForUser({
+    userId: user.id,
+    mfaPending: mfaRequired,
+    ipAddress: request.ip,
+    userAgent,
+  });
+  setSessionCookie(reply, rawToken, request);
+
+  await writeAuditLog({
+    actorUserId: user.id,
+    actorEmail: user.email,
+    action: 'auth.google_login_success',
+    entityType: 'user',
+    entityId: user.id,
+    ipAddress: request.ip,
+    afterValues: { mfaRequired },
+  });
+
+  return {
+    ok: true,
+    mode: 'login',
+    mfaRequired,
+    mustChangePassword,
+    user: {
+      id: user.id,
+      userId: user.id,
+      email: user.email,
+      fullName: user.fullName,
+      role: user.role,
+      subCompanyId: user.subCompanyId ?? null,
+      mfaEnabled: mfaRequired,
+      mustChangePassword,
+      googleSsoEnabled: true,
+      hasLocalPassword,
+    },
+  };
+}
+
 export async function registerAuthRoutes(app: FastifyInstance) {
   // Register async session & MFA verification hook on the root Fastify instance
   app.addHook('preHandler', authenticateRequest);
+
+  app.get('/api/auth/providers', { schema: { tags: ['Auth'] } }, async () => {
+    const demoMode = isUsingDemoStore();
+    const googleEnabled = isGoogleOAuthConfigured() || demoMode;
+
+    if (!demoMode) {
+      return {
+        googleEnabled,
+        demoMode: false,
+      };
+    }
+
+    const demoGoogleAccounts = await Promise.all(
+      demoStore.users.map(async (u) => {
+        const authState = await getOrInitDemoAuthState(u.id);
+        return {
+          id: u.id,
+          email: u.email,
+          fullName: u.fullName,
+          role: u.role,
+          googleSsoEnabled: Boolean(authState?.googleSsoEnabled),
+        };
+      })
+    );
+
+    return {
+      googleEnabled,
+      demoMode: true,
+      demoGoogleAccounts,
+    };
+  });
 
   app.get('/api/auth/me', { schema: { tags: ['Auth'] } }, async (request) => {
     const mode = getRuntimeMode();
@@ -73,9 +548,261 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       user: {
         ...request.actor,
         id: request.actor.userId,
+        mustChangePassword: Boolean(request.actor.mustChangePassword),
+        googleSsoEnabled: Boolean(request.actor.googleSsoEnabled),
+        hasLocalPassword: Boolean(request.actor.hasLocalPassword),
       },
       sessionTimeoutMinutes,
     };
+  });
+
+  app.post('/api/auth/forgot-password', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    const parsed = forgotPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+    }
+
+    const emailNormalized = parsed.data.email.trim().toLowerCase();
+    const genericResponse = {
+      sent: true,
+      message: 'If an active account matches that email, password reset instructions have been sent.',
+    };
+
+    const emailLimit = checkAuthAttemptLimit('forgot', emailNormalized, 5);
+    const ipLimit = checkAuthAttemptLimit('forgot', `ip:${request.ip}`, 20);
+    recordFailedAuthAttempt('forgot', emailNormalized);
+    recordFailedAuthAttempt('forgot', `ip:${request.ip}`);
+
+    if (!emailLimit.allowed || !ipLimit.allowed) {
+      return reply.status(200).send(genericResponse);
+    }
+
+    const rawToken = generateSessionToken();
+    const tokenHash = hashToken(rawToken);
+    const expiresAtMs = Date.now() + PASSWORD_RESET_TTL_MS;
+    const resetUrl = `${getPublicAppUrl()}/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+    if (isUsingDemoStore()) {
+      const user = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+      const authState = user ? await getOrInitDemoAuthState(user.id) : null;
+      if (!user || !authState || authState.status !== 'active') {
+        return reply.status(200).send(genericResponse);
+      }
+
+      saveDemoPasswordResetToken({
+        id: `prt-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        tokenHash,
+        expiresAt: expiresAtMs,
+        usedAt: null,
+        createdAt: Date.now(),
+      });
+
+      const html = wrapBrandedEmailHtml({
+        title: 'Reset Your Password',
+        eyebrow: 'Account Security',
+        bodyHtml: `
+          <p style="margin:0 0 14px 0;">Hello ${user.fullName},</p>
+          <p style="margin:0 0 18px 0;">We received a request to reset the password for your Interstate Homes account. Use the button below to choose a new password. This link expires in 30 minutes.</p>
+          <p style="margin:0 0 20px 0;">
+            <a href="${resetUrl}" style="display:inline-block;background-color:#0E1320;color:#FFFFFF;text-decoration:none;font-family:Montserrat,Arial,sans-serif;font-weight:700;font-size:14px;padding:12px 20px;">Reset Password</a>
+          </p>
+          <p style="margin:0;font-size:13px;color:#5F5F5A;">If you did not request a password reset, you can safely ignore this email.</p>
+        `,
+        footerNote: 'For your security, all active sessions will be signed out once your password is reset.',
+      });
+
+      await sendAndLogEmail({
+        to: user.email,
+        subject: 'Interstate Homes — Password Reset Instructions',
+        templateName: 'password_reset',
+        html,
+        triggeredByUserId: user.id,
+        relatedEntityType: 'user',
+        relatedEntityId: user.id,
+      });
+
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.password_reset_requested',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+      });
+
+      return reply.status(200).send(genericResponse);
+    }
+
+    const db = getDb();
+    const [user] = await db
+      .select({ id: users.id, email: users.email, fullName: users.fullName, status: users.status })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${emailNormalized}`)
+      .limit(1);
+
+    if (!user || user.status !== 'active') {
+      return reply.status(200).send(genericResponse);
+    }
+
+    await db.insert(passwordResetTokens).values({
+      userId: user.id,
+      tokenHash,
+      expiresAt: new Date(expiresAtMs),
+    });
+
+    const html = wrapBrandedEmailHtml({
+      title: 'Reset Your Password',
+      eyebrow: 'Account Security',
+      bodyHtml: `
+        <p style="margin:0 0 14px 0;">Hello ${user.fullName},</p>
+        <p style="margin:0 0 18px 0;">We received a request to reset the password for your Interstate Homes account. Use the button below to choose a new password. This link expires in 30 minutes.</p>
+        <p style="margin:0 0 20px 0;">
+          <a href="${resetUrl}" style="display:inline-block;background-color:#0E1320;color:#FFFFFF;text-decoration:none;font-family:Montserrat,Arial,sans-serif;font-weight:700;font-size:14px;padding:12px 20px;">Reset Password</a>
+        </p>
+        <p style="margin:0;font-size:13px;color:#5F5F5A;">If you did not request a password reset, you can safely ignore this email.</p>
+      `,
+      footerNote: 'For your security, all active sessions will be signed out once your password is reset.',
+    });
+
+    await sendAndLogEmail({
+      to: user.email,
+      subject: 'Interstate Homes — Password Reset Instructions',
+      templateName: 'password_reset',
+      html,
+      triggeredByUserId: user.id,
+      relatedEntityType: 'user',
+      relatedEntityId: user.id,
+    });
+
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.password_reset_requested',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: request.ip,
+    });
+
+    return reply.status(200).send(genericResponse);
+  });
+
+  app.post('/api/auth/reset-password', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    const parsed = resetPasswordSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+    }
+
+    const minLength = await getMinPasswordLength();
+    if (parsed.data.newPassword.length < minLength) {
+      return reply.status(400).send({
+        error: 'WeakPassword',
+        message: `New password must be at least ${minLength} characters long.`,
+      });
+    }
+
+    const tokenHash = hashToken(parsed.data.token.trim());
+    const now = Date.now();
+
+    if (isUsingDemoStore()) {
+      const tokenRecord = getDemoPasswordResetTokenByHash(tokenHash);
+      if (!tokenRecord || tokenRecord.usedAt !== null || tokenRecord.expiresAt <= now) {
+        return reply.status(400).send({
+          error: 'InvalidOrExpiredToken',
+          message: 'Password reset link is invalid or has expired.',
+        });
+      }
+
+      const user = demoStore.users.find((u) => u.id === tokenRecord.userId);
+      const authState = user ? await getOrInitDemoAuthState(user.id) : null;
+      if (!user || !authState || authState.status !== 'active') {
+        return reply.status(400).send({
+          error: 'InvalidOrExpiredToken',
+          message: 'Password reset link is invalid or has expired.',
+        });
+      }
+
+      authState.passwordHash = await hashPassword(parsed.data.newPassword);
+      authState.mustChangePassword = false;
+      authState.failedLoginAttempts = 0;
+      tokenRecord.usedAt = now;
+      invalidateUserDemoPasswordResetTokens(user.id);
+      revokeUserDemoSessions(user.id);
+
+      await writeAuditLog({
+        actorUserId: user.id,
+        actorEmail: user.email,
+        action: 'auth.password_reset_completed',
+        entityType: 'user',
+        entityId: user.id,
+        ipAddress: request.ip,
+      });
+
+      return { reset: true };
+    }
+
+    const db = getDb();
+    const [tokenRow] = await db
+      .select()
+      .from(passwordResetTokens)
+      .where(eq(passwordResetTokens.tokenHash, tokenHash))
+      .limit(1);
+
+    if (!tokenRow || tokenRow.usedAt !== null || tokenRow.expiresAt.getTime() <= now) {
+      return reply.status(400).send({
+        error: 'InvalidOrExpiredToken',
+        message: 'Password reset link is invalid or has expired.',
+      });
+    }
+
+    const [user] = await db
+      .select({ id: users.id, email: users.email, status: users.status })
+      .from(users)
+      .where(eq(users.id, tokenRow.userId))
+      .limit(1);
+
+    if (!user || user.status !== 'active') {
+      return reply.status(400).send({
+        error: 'InvalidOrExpiredToken',
+        message: 'Password reset link is invalid or has expired.',
+      });
+    }
+
+    const newHash = await hashPassword(parsed.data.newPassword);
+    const nowDate = new Date(now);
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(users)
+        .set({
+          passwordHash: newHash,
+          mustChangePassword: false,
+          failedLoginAttempts: 0,
+          updatedAt: nowDate,
+        })
+        .where(eq(users.id, user.id));
+
+      await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: nowDate })
+        .where(and(eq(passwordResetTokens.userId, user.id), isNull(passwordResetTokens.usedAt)));
+
+      await tx
+        .update(sessions)
+        .set({ revokedAt: nowDate })
+        .where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)));
+    });
+
+    await writeAuditLog({
+      actorUserId: user.id,
+      actorEmail: user.email,
+      action: 'auth.password_reset_completed',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: request.ip,
+    });
+
+    return { reset: true };
   });
 
   app.post('/api/auth/login', { schema: { tags: ['Auth'] } }, async (request, reply) => {
@@ -130,6 +857,19 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           afterValues: { reason: 'account_disabled' },
         });
         return reply.status(403).send({ error: 'AccountDisabled', message: 'User account is disabled.' });
+      }
+
+      if (!authState.passwordHash) {
+        await writeAuditLog({
+          actorUserId: user.id,
+          actorEmail: emailNormalized,
+          action: 'AUTH_LOGIN_FAILED',
+          entityType: 'user',
+          entityId: user.id,
+          ipAddress: request.ip,
+          afterValues: { reason: 'user_not_found_or_no_password' },
+        });
+        return reply.status(401).send({ error: 'InvalidCredentials', message: 'Invalid email or password.' });
       }
 
       const valid = await verifyPassword(parsed.data.password, authState.passwordHash);
@@ -187,6 +927,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
       return {
         mfaRequired,
+        mustChangePassword: Boolean(authState.mustChangePassword),
         user: {
           id: user.id,
           userId: user.id,
@@ -195,6 +936,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           role: user.role,
           subCompanyId: user.subCompanyId,
           mfaEnabled: mfaRequired,
+          mustChangePassword: Boolean(authState.mustChangePassword),
+          googleSsoEnabled: Boolean(authState.googleSsoEnabled),
+          hasLocalPassword: Boolean(authState.passwordHash),
         },
       };
     }
@@ -317,6 +1061,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
     return {
       mfaRequired,
+      mustChangePassword: Boolean(user.mustChangePassword),
       user: {
         id: user.id,
         userId: user.id,
@@ -325,6 +1070,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         role: user.role,
         subCompanyId: user.subCompanyId ?? null,
         mfaEnabled: mfaRequired,
+        mustChangePassword: Boolean(user.mustChangePassword),
+        googleSsoEnabled: Boolean(user.googleSsoEnabled),
+        hasLocalPassword: Boolean(user.passwordHash),
       },
     };
   });
@@ -476,6 +1224,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
           role: user.role,
           subCompanyId: user.subCompanyId,
           mfaEnabled: true,
+          mustChangePassword: Boolean(authState.mustChangePassword),
+          googleSsoEnabled: Boolean(authState.googleSsoEnabled),
+          hasLocalPassword: Boolean(authState.passwordHash),
         },
       };
     }
@@ -589,6 +1340,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         role: user.role,
         subCompanyId: user.subCompanyId ?? null,
         mfaEnabled: true,
+        mustChangePassword: Boolean(user.mustChangePassword),
+        googleSsoEnabled: Boolean(user.googleSsoEnabled),
+        hasLocalPassword: Boolean(user.passwordHash),
       },
     };
   });
@@ -617,6 +1371,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       const authState = await getOrInitDemoAuthState(request.actor.userId);
       if (!authState) {
         return reply.status(401).send({ error: 'Unauthorized' });
+      }
+      if (!authState.passwordHash) {
+        return reply.status(401).send({ error: 'InvalidCredentials', message: 'Password verification failed.' });
       }
       const valid = await verifyPassword(parsed.data.password, authState.passwordHash);
       if (!valid) {
@@ -736,6 +1493,12 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       if (!authState) {
         return reply.status(404).send({ error: 'UserNotFound' });
       }
+      if (!authState.passwordHash) {
+        return reply.status(401).send({
+          error: 'InvalidCredentials',
+          message: 'Current password is incorrect.',
+        });
+      }
       const valid = await verifyPassword(parsed.data.currentPassword, authState.passwordHash);
       if (!valid) {
         await writeAuditLog({
@@ -753,6 +1516,8 @@ export async function registerAuthRoutes(app: FastifyInstance) {
       }
 
       authState.passwordHash = newHash;
+      authState.mustChangePassword = false;
+      request.actor.mustChangePassword = false;
       await writeAuditLog({
         actorUserId: request.actor.userId,
         actorEmail: request.actor.email,
@@ -794,8 +1559,9 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
     await db
       .update(users)
-      .set({ passwordHash: newHash, updatedAt: new Date() })
+      .set({ passwordHash: newHash, mustChangePassword: false, updatedAt: new Date() })
       .where(eq(users.id, user.id));
+    request.actor.mustChangePassword = false;
 
     await writeAuditLog({
       actorUserId: user.id,
@@ -849,5 +1615,183 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
 
     return { ok: true };
+  });
+
+  app.get('/api/auth/google/start', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    const query = (request.query ?? {}) as { mode?: string; returnTo?: string };
+    const mode: GoogleOAuthMode = query.mode === 'reauth' ? 'reauth' : 'login';
+    const safeReturnTo = sanitizeReturnTo(query.returnTo);
+    const publicAppUrl = getPublicAppUrl();
+
+    if (!isGoogleOAuthConfigured()) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=not_configured`);
+    }
+
+    const actorUserId =
+      request.actor?.authenticated && request.actor.userId !== 'anonymous'
+        ? request.actor.userId
+        : undefined;
+
+    if (mode === 'reauth' && !actorUserId) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=invalid_state`);
+    }
+
+    const pkce = generatePkcePair();
+    const oauthState = crypto.randomBytes(16).toString('base64url');
+    const encryptedState = createSignedOAuthState({
+      codeVerifier: pkce.codeVerifier,
+      mode,
+      actorUserId: mode === 'reauth' ? actorUserId : undefined,
+      returnTo: safeReturnTo,
+      state: oauthState,
+    });
+
+    setGoogleStateCookie(reply, encryptedState, request);
+    const authUrl = buildGoogleAuthorizationUrl({
+      state: oauthState,
+      codeChallenge: pkce.codeChallenge,
+      loginHint: mode === 'reauth' ? request.actor.email : undefined,
+    });
+
+    return reply.status(302).redirect(authUrl);
+  });
+
+  app.get('/api/auth/google/callback', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    const query = (request.query ?? {}) as { code?: string; state?: string; error?: string };
+    const publicAppUrl = getPublicAppUrl();
+    const cookieToken = request.cookies?.[GOOGLE_OAUTH_STATE_COOKIE];
+
+    clearGoogleStateCookie(reply, request);
+
+    const statePayload = cookieToken ? verifySignedOAuthState(cookieToken) : null;
+    const stateMatches =
+      Boolean(statePayload) &&
+      typeof query.state === 'string' &&
+      query.state.length > 0 &&
+      statePayload!.state.length === query.state.length &&
+      crypto.timingSafeEqual(Buffer.from(statePayload!.state), Buffer.from(query.state));
+
+    if (!statePayload || !stateMatches) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=invalid_state`);
+    }
+
+    if (query.error || !query.code) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=cancelled`);
+    }
+
+    let identity: GoogleIdentity;
+    try {
+      identity = await exchangeGoogleCodeForIdentity({
+        code: query.code,
+        codeVerifier: statePayload.codeVerifier,
+      });
+    } catch {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=cancelled`);
+    }
+
+    if (!identity.emailVerified) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?googleError=email_unverified`);
+    }
+
+    const result = await processGoogleIdentityAuth({
+      identity,
+      mode: statePayload.mode,
+      actorUserId: statePayload.actorUserId,
+      request,
+      reply,
+    });
+
+    if (!result.ok) {
+      if (result.error === 'account_mismatch') {
+        return reply.status(302).redirect(`${publicAppUrl}/login?googleError=account_mismatch`);
+      }
+      return reply
+        .status(302)
+        .redirect(
+          `${publicAppUrl}/login?googleError=not_authorized&email=${encodeURIComponent(result.email)}&reason=${result.reason}`
+        );
+    }
+
+    const safeReturnTo = sanitizeReturnTo(statePayload.returnTo);
+    if (result.mode === 'reauth') {
+      const separator = safeReturnTo.includes('?') ? '&' : '?';
+      return reply.status(302).redirect(`${publicAppUrl}${safeReturnTo}${separator}reauth=google_ok`);
+    }
+
+    if (result.mfaRequired) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?mfa=1`);
+    }
+    if (result.mustChangePassword) {
+      return reply.status(302).redirect(`${publicAppUrl}/login?changePassword=1`);
+    }
+    return reply.status(302).redirect(`${publicAppUrl}${safeReturnTo || '/'}`);
+  });
+
+  app.post('/api/auth/google/demo-login', { schema: { tags: ['Auth'] } }, async (request, reply) => {
+    if (!isUsingDemoStore() || isGoogleOAuthConfigured()) {
+      return reply.status(404).send({ error: 'Not found' });
+    }
+
+    const parsed = demoGoogleLoginSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+    }
+
+    const emailNormalized = parsed.data.email.trim().toLowerCase();
+    const mode: GoogleOAuthMode = parsed.data.mode === 'reauth' ? 'reauth' : 'login';
+
+    if (mode === 'reauth' && (!request.actor?.authenticated || request.actor.userId === 'anonymous')) {
+      return reply.status(401).send({ error: 'Unauthorized', message: 'Authentication required.' });
+    }
+
+    const existingUser = demoStore.users.find((u) => u.email.toLowerCase() === emailNormalized);
+    const existingAuthState = existingUser ? await getOrInitDemoAuthState(existingUser.id) : null;
+    const resolvedSub =
+      parsed.data.sub?.trim() ||
+      existingAuthState?.googleSub ||
+      `demo-sub-${emailNormalized}`;
+
+    const result = await processGoogleIdentityAuth({
+      identity: {
+        sub: resolvedSub,
+        email: emailNormalized,
+        emailVerified: true,
+        fullName: parsed.data.fullName?.trim() || existingUser?.fullName || null,
+      },
+      mode,
+      actorUserId: mode === 'reauth' ? request.actor.userId : undefined,
+      request,
+      reply,
+    });
+
+    if (!result.ok) {
+      if (result.error === 'account_mismatch') {
+        return reply.status(403).send({
+          authorized: false,
+          error: 'account_mismatch',
+          email: result.email,
+        });
+      }
+      return reply.status(403).send({
+        authorized: false,
+        error: 'not_authorized',
+        email: result.email,
+        reason: result.reason,
+      });
+    }
+
+    if (result.mode === 'reauth') {
+      return {
+        authorized: true,
+        reauthenticatedAt: result.reauthenticatedAt,
+      };
+    }
+
+    return {
+      authorized: true,
+      mfaRequired: result.mfaRequired,
+      mustChangePassword: result.mustChangePassword,
+      user: result.user,
+    };
   });
 }

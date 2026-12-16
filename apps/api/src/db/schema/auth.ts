@@ -2,6 +2,7 @@ import {
   pgTable,
   uuid,
   text,
+  varchar,
   boolean,
   integer,
   timestamp,
@@ -21,6 +22,9 @@ export const users = pgTable('users', {
   mfaEnabled: boolean('mfa_enabled').notNull().default(false),
   approvalLimitCents: bigint('approval_limit_cents', { mode: 'number' }),
   status: text('status').notNull().default('active'), // active | disabled | locked
+  googleSub: varchar('google_sub', { length: 255 }).unique(),
+  googleSsoEnabled: boolean('google_sso_enabled').notNull().default(false),
+  mustChangePassword: boolean('must_change_password').notNull().default(false),
   failedLoginAttempts: integer('failed_login_attempts').notNull().default(0),
   lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
@@ -75,5 +79,29 @@ export const auditLogs = pgTable('audit_logs', {
   ipAddress: text('ip_address'),
   beforeValues: jsonb('before_values').$type<Record<string, unknown> | null>(),
   afterValues: jsonb('after_values').$type<Record<string, unknown> | null>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const passwordResetTokens = pgTable('password_reset_tokens', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id')
+    .notNull()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  tokenHash: varchar('token_hash', { length: 128 }).notNull().unique(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  usedAt: timestamp('used_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const googleAccessRequests = pgTable('google_access_requests', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  email: varchar('email', { length: 255 }).notNull(),
+  googleSub: varchar('google_sub', { length: 255 }),
+  fullName: varchar('full_name', { length: 255 }),
+  status: varchar('status', { length: 32 }).notNull().default('pending'),
+  attemptCount: integer('attempt_count').notNull().default(1),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+  reviewedByUserId: uuid('reviewed_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });

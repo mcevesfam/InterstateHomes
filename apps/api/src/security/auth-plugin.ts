@@ -26,6 +26,9 @@ export interface RequestActor {
   lastReauthAt: number;
   mfaEnabled?: boolean;
   authenticated?: boolean;
+  mustChangePassword?: boolean;
+  googleSsoEnabled?: boolean;
+  hasLocalPassword?: boolean;
 }
 
 declare module 'fastify' {
@@ -63,14 +66,22 @@ export function isSecureRequest(request?: FastifyRequest): boolean {
   return request.protocol === 'https';
 }
 
+const PUBLIC_AUTH_PATHS = new Set<string>([
+  '/api/health',
+  '/api/auth/login',
+  '/api/auth/mfa/verify',
+  '/api/auth/logout',
+  '/api/auth/providers',
+  '/api/auth/forgot-password',
+  '/api/auth/reset-password',
+  '/api/auth/google/start',
+  '/api/auth/google/callback',
+  '/api/auth/google/demo-login',
+]);
+
 function isPublicPath(url: string): boolean {
   const pathname = url.split('?')[0] ?? '/';
-  if (
-    pathname === '/api/health' ||
-    pathname === '/api/auth/login' ||
-    pathname === '/api/auth/mfa/verify' ||
-    pathname === '/api/auth/logout'
-  ) {
+  if (PUBLIC_AUTH_PATHS.has(pathname)) {
     return true;
   }
   // Protect Swagger/OpenAPI in production Postgres mode
@@ -91,7 +102,41 @@ export interface DemoAuthUserState {
   mfaSecretEncrypted: string | null;
   failedLoginAttempts: number;
   status: 'active' | 'disabled' | 'locked';
+  googleSub: string | null;
+  googleSsoEnabled: boolean;
+  mustChangePassword: boolean;
 }
+
+export interface DemoPasswordResetToken {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: number;
+  usedAt: number | null;
+  createdAt: number;
+}
+
+export type GoogleAccessRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface DemoGoogleAccessRequest {
+  id: string;
+  email: string;
+  googleSub: string | null;
+  fullName: string | null;
+  status: GoogleAccessRequestStatus;
+  attemptCount: number;
+  lastAttemptAt: number;
+  reviewedByUserId: string | null;
+  reviewedAt: number | null;
+  createdAt: number;
+}
+
+export const DEFAULT_GOOGLE_SSO_ENABLED_DEMO_USER_IDS = new Set<string>([
+  'usr-chase',
+  'usr-amanda',
+]);
+
+export type AuthAttemptBucket = 'mfa' | 'reauth' | 'forgot' | 'reset';
 
 export interface MemorySession {
   id: string;
@@ -111,6 +156,8 @@ const demoAuthStateMap = new Map<string, DemoAuthUserState>();
 const demoSessionMap = new Map<string, MemorySession>();
 const authRateLimitMap = new Map<string, number[]>();
 const pendingMfaSetupMap = new Map<string, { encryptedSecret: string; expiresAt: number }>();
+export const demoPasswordResetTokens = new Map<string, DemoPasswordResetToken>();
+export const demoGoogleAccessRequests = new Map<string, DemoGoogleAccessRequest>();
 let cachedDefaultDemoPasswordHash: string | null = null;
 
 async function getDefaultDemoPasswordHash(): Promise<string> {
@@ -135,13 +182,120 @@ export async function getOrInitDemoAuthState(userId: string): Promise<DemoAuthUs
     mfaSecretEncrypted: null,
     failedLoginAttempts: 0,
     status: user.status,
+    googleSub: null,
+    googleSsoEnabled: DEFAULT_GOOGLE_SSO_ENABLED_DEMO_USER_IDS.has(user.id),
+    mustChangePassword: false,
   };
   demoAuthStateMap.set(userId, state);
   return state;
 }
 
-export function setDemoAuthState(userId: string, state: DemoAuthUserState): void {
-  demoAuthStateMap.set(userId, state);
+export type SetDemoAuthUserStateInput = Omit<
+  DemoAuthUserState,
+  'googleSub' | 'googleSsoEnabled' | 'mustChangePassword'
+> &
+  Partial<Pick<DemoAuthUserState, 'googleSub' | 'googleSsoEnabled' | 'mustChangePassword'>>;
+
+export function setDemoAuthState(userId: string, state: SetDemoAuthUserStateInput): void {
+  demoAuthStateMap.set(userId, {
+    ...state,
+    googleSub: state.googleSub ?? null,
+    googleSsoEnabled:
+      state.googleSsoEnabled ?? DEFAULT_GOOGLE_SSO_ENABLED_DEMO_USER_IDS.has(userId),
+    mustChangePassword: state.mustChangePassword ?? false,
+  });
+}
+
+export function saveDemoPasswordResetToken(token: DemoPasswordResetToken): DemoPasswordResetToken {
+  demoPasswordResetTokens.set(token.tokenHash, token);
+  return token;
+}
+
+export function getDemoPasswordResetTokenByHash(
+  tokenHash: string
+): DemoPasswordResetToken | undefined {
+  return demoPasswordResetTokens.get(tokenHash);
+}
+
+export function invalidateUserDemoPasswordResetTokens(userId: string): void {
+  const now = Date.now();
+  for (const token of demoPasswordResetTokens.values()) {
+    if (token.userId === userId && token.usedAt === null) {
+      token.usedAt = now;
+    }
+  }
+}
+
+export function listDemoGoogleAccessRequests(): DemoGoogleAccessRequest[] {
+  return Array.from(demoGoogleAccessRequests.values()).sort(
+    (a, b) => b.lastAttemptAt - a.lastAttemptAt
+  );
+}
+
+export function findDemoGoogleAccessRequestByEmail(
+  email: string
+): DemoGoogleAccessRequest | undefined {
+  const normalized = email.trim().toLowerCase();
+  for (const req of demoGoogleAccessRequests.values()) {
+    if (req.email.toLowerCase() === normalized) {
+      return req;
+    }
+  }
+  return undefined;
+}
+
+export function getDemoGoogleAccessRequestById(
+  id: string
+): DemoGoogleAccessRequest | undefined {
+  return demoGoogleAccessRequests.get(id);
+}
+
+export function saveDemoGoogleAccessRequest(
+  requestRecord: DemoGoogleAccessRequest
+): DemoGoogleAccessRequest {
+  demoGoogleAccessRequests.set(requestRecord.id, requestRecord);
+  return requestRecord;
+}
+
+export function upsertDemoGoogleAccessRequest(params: {
+  email: string;
+  googleSub?: string | null;
+  fullName?: string | null;
+}): DemoGoogleAccessRequest {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const now = Date.now();
+  const existing = findDemoGoogleAccessRequestByEmail(normalizedEmail);
+  if (existing) {
+    existing.attemptCount += 1;
+    existing.lastAttemptAt = now;
+    if (params.googleSub !== undefined && params.googleSub !== null) {
+      existing.googleSub = params.googleSub;
+    }
+    if (params.fullName !== undefined && params.fullName !== null) {
+      existing.fullName = params.fullName;
+    }
+    if (existing.status === 'rejected') {
+      existing.status = 'pending';
+      existing.reviewedByUserId = null;
+      existing.reviewedAt = null;
+    }
+    return existing;
+  }
+
+  const created: DemoGoogleAccessRequest = {
+    id: `gar-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    email: normalizedEmail,
+    googleSub: params.googleSub ?? null,
+    fullName: params.fullName ?? null,
+    status: 'pending',
+    attemptCount: 1,
+    lastAttemptAt: now,
+    reviewedByUserId: null,
+    reviewedAt: null,
+    createdAt: now,
+  };
+  demoGoogleAccessRequests.set(created.id, created);
+  return created;
 }
 
 export function getDemoSessionByToken(rawToken: string): MemorySession | undefined {
@@ -168,7 +322,7 @@ export function revokeUserDemoSessions(userId: string): void {
 }
 
 export function checkAuthAttemptLimit(
-  bucket: 'mfa' | 'reauth',
+  bucket: AuthAttemptBucket,
   subjectId: string,
   maxAttempts = 5,
   windowMs = 15 * 60_000
@@ -181,7 +335,7 @@ export function checkAuthAttemptLimit(
 }
 
 export function recordFailedAuthAttempt(
-  bucket: 'mfa' | 'reauth',
+  bucket: AuthAttemptBucket,
   subjectId: string,
   windowMs = 15 * 60_000
 ): number {
@@ -193,7 +347,7 @@ export function recordFailedAuthAttempt(
   return recent.length;
 }
 
-export function clearAuthAttempts(bucket: 'mfa' | 'reauth', subjectId: string): void {
+export function clearAuthAttempts(bucket: AuthAttemptBucket, subjectId: string): void {
   authRateLimitMap.delete(`${bucket}:${subjectId}`);
 }
 
@@ -220,6 +374,8 @@ export function resetDemoAuthState(): void {
   demoSessionMap.clear();
   authRateLimitMap.clear();
   pendingMfaSetupMap.clear();
+  demoPasswordResetTokens.clear();
+  demoGoogleAccessRequests.clear();
   cachedDefaultDemoPasswordHash = null;
 }
 
@@ -343,6 +499,7 @@ export function resolveRequestActor(request: FastifyRequest): RequestActor {
         : null;
 
     const matchedUser = demoStore.users.find((u) => u.role === role) ?? demoStore.users[0]!;
+    const cachedAuth = demoAuthStateMap.get(matchedUser.id);
     return {
       userId: matchedUser.id,
       email: matchedUser.email,
@@ -351,8 +508,12 @@ export function resolveRequestActor(request: FastifyRequest): RequestActor {
       subCompanyId,
       approvalLimitCents: matchedUser.approvalLimitCents,
       lastReauthAt: Date.now(),
-      mfaEnabled: false,
+      mfaEnabled: cachedAuth ? Boolean(cachedAuth.mfaEnabled && cachedAuth.mfaSecretEncrypted) : false,
       authenticated: true,
+      mustChangePassword: cachedAuth?.mustChangePassword ?? false,
+      googleSsoEnabled:
+        cachedAuth?.googleSsoEnabled ?? DEFAULT_GOOGLE_SSO_ENABLED_DEMO_USER_IDS.has(matchedUser.id),
+      hasLocalPassword: cachedAuth ? Boolean(cachedAuth.passwordHash) : true,
     };
   }
 
@@ -367,6 +528,9 @@ export function resolveRequestActor(request: FastifyRequest): RequestActor {
     lastReauthAt: 0,
     mfaEnabled: false,
     authenticated: false,
+    mustChangePassword: false,
+    googleSsoEnabled: false,
+    hasLocalPassword: false,
   };
 }
 
@@ -429,8 +593,11 @@ export async function authenticateRequest(
         subCompanyId: users.subCompanyId,
         approvalLimitCents: users.approvalLimitCents,
         status: users.status,
+        passwordHash: users.passwordHash,
         mfaEnabled: users.mfaEnabled,
         mfaSecretEncrypted: users.mfaSecretEncrypted,
+        googleSsoEnabled: users.googleSsoEnabled,
+        mustChangePassword: users.mustChangePassword,
       })
       .from(sessions)
       .innerJoin(users, eq(sessions.userId, users.id))
@@ -485,6 +652,9 @@ export async function authenticateRequest(
       lastReauthAt: record.lastReauthAt.getTime(),
       mfaEnabled: Boolean(record.mfaEnabled && record.mfaSecretEncrypted),
       authenticated: !isPendingMfa,
+      mustChangePassword: Boolean(record.mustChangePassword),
+      googleSsoEnabled: Boolean(record.googleSsoEnabled),
+      hasLocalPassword: Boolean(record.passwordHash),
     };
 
     if (isPendingMfa) {
@@ -559,6 +729,9 @@ export async function authenticateRequest(
     lastReauthAt: memSession.lastReauthAt,
     mfaEnabled: Boolean(authState.mfaEnabled && authState.mfaSecretEncrypted),
     authenticated: !memSession.mfaPending,
+    mustChangePassword: Boolean(authState.mustChangePassword),
+    googleSsoEnabled: Boolean(authState.googleSsoEnabled),
+    hasLocalPassword: Boolean(authState.passwordHash),
   };
 
   if (memSession.mfaPending) {
@@ -573,6 +746,10 @@ export async function authenticateRequest(
   }
 
   memSession.lastActivityAt = Date.now();
+}
+
+export function isPasswordChangeRequired(actor: RequestActor): boolean {
+  return Boolean(actor.mustChangePassword);
 }
 
 export function requirePermission(permission: Permission) {

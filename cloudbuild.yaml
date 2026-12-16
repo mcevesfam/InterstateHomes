@@ -118,8 +118,10 @@ steps:
       - --port=8080
       - --allow-unauthenticated
       - --service-account=interstate-api-${_ENV}@$PROJECT_ID.iam.gserviceaccount.com
-      - --set-env-vars=NODE_ENV=production,DEMO_MODE=false,GCS_BUCKET=${_GCS_BUCKET},CORS_ORIGIN=${_CORS_ORIGIN},EMAIL_PROVIDER=${_EMAIL_PROVIDER},EMAIL_FROM=${_EMAIL_FROM}
+      - --set-env-vars=NODE_ENV=production,DEMO_MODE=false,GCS_BUCKET=${_GCS_BUCKET},CORS_ORIGIN=${_CORS_ORIGIN},PUBLIC_APP_URL=${_CORS_ORIGIN},EMAIL_PROVIDER=${_EMAIL_PROVIDER},EMAIL_FROM=${_EMAIL_FROM}
       - --set-secrets=DATABASE_URL=interstate-${_ENV}-database-url:latest,APP_ENCRYPTION_KEY=interstate-${_ENV}-app-encryption-key:latest,SESSION_SECRET=interstate-${_ENV}-session-secret:latest,DOCUSEAL_API_KEY=interstate-${_ENV}-docuseal-api-key:latest,RESEND_API_KEY=interstate-${_ENV}-resend-api-key:latest
+      # Optional Google SSO secrets (add to --set-secrets above once provisioned in Secret Manager):
+      #   ,GOOGLE_CLIENT_ID=interstate-${_ENV}-google-client-id:latest,GOOGLE_CLIENT_SECRET=interstate-${_ENV}-google-client-secret:latest
       - --min-instances=0
       - --max-instances=10
       - --cpu=1

@@ -585,7 +585,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [telemetryErrors, setTelemetryErrors] = useState(0);
   const mainScrollRef = useRef<HTMLDivElement>(null);
 
-  const isAuthRoute = pathname === '/login' || pathname.startsWith('/login/');
+  const isAuthRoute =
+    pathname === '/login' ||
+    pathname.startsWith('/login/') ||
+    pathname === '/reset-password' ||
+    pathname.startsWith('/reset-password/');
 
   useEffect(() => {
     setMobileNavOpen(false);
@@ -623,7 +627,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   // Hydrate live sidebar badges from /api/dashboard/summary (no hardcoded counts)
   useEffect(() => {
-    if (isAuthRoute || loading || authError || (authMode === 'postgres' && !authenticated)) {
+    if (
+      isAuthRoute ||
+      loading ||
+      authError ||
+      (authMode === 'postgres' && !authenticated) ||
+      (authenticated && user?.mustChangePassword)
+    ) {
       return;
     }
 
@@ -654,7 +664,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.removeEventListener('interstate:dashboard-updated', loadBadges);
     };
-  }, [isAuthRoute, loading, authError, authMode, authenticated, role, subCompanyId, pathname]);
+  }, [isAuthRoute, loading, authError, authMode, authenticated, user?.mustChangePassword, role, subCompanyId, pathname]);
 
   // Admin pending feedback count (only fetch when role can manage feedback)
   useEffect(() => {
@@ -663,6 +673,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       loading ||
       authError ||
       (authMode === 'postgres' && !authenticated) ||
+      (authenticated && user?.mustChangePassword) ||
       !canAccess(role, 'feedback:manage')
     ) {
       setPendingFeedbackCount(0);
@@ -677,13 +688,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     loadFeedbackSummary();
     window.addEventListener('interstate:feedback-updated', loadFeedbackSummary);
     return () => window.removeEventListener('interstate:feedback-updated', loadFeedbackSummary);
-  }, [isAuthRoute, loading, authError, authMode, authenticated, role, subCompanyId]);
+  }, [isAuthRoute, loading, authError, authMode, authenticated, user?.mustChangePassword, role, subCompanyId]);
 
   useEffect(() => {
     if (!isAuthRoute && !loading && !authError && authMode === 'postgres' && !authenticated) {
       router.replace('/login');
     }
   }, [isAuthRoute, loading, authError, authMode, authenticated, router]);
+
+  useEffect(() => {
+    if (!isAuthRoute && !loading && !authError && authenticated && user?.mustChangePassword) {
+      router.replace('/login?changePassword=1');
+    }
+  }, [isAuthRoute, loading, authError, authenticated, user?.mustChangePassword, router]);
 
   useEffect(() => {
     if (
@@ -759,6 +776,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <InterstateLogo variant="light" />
         <div className="text-xs font-display uppercase tracking-[0.14em] text-[#5F5F5A]">
           Redirecting to sign in…
+        </div>
+      </div>
+    );
+  }
+
+  if (authenticated && user?.mustChangePassword) {
+    return (
+      <div className="h-[100dvh] overflow-y-auto md:h-auto md:min-h-screen safe-top safe-bottom flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
+        <InterstateLogo variant="light" />
+        <div className="text-xs font-display uppercase tracking-[0.14em] text-[#5F5F5A]">
+          Redirecting to password update…
         </div>
       </div>
     );

@@ -13,7 +13,12 @@ export interface AuthUser {
   role: UserRole;
   subCompanyId: string | null;
   mfaEnabled?: boolean;
+  mustChangePassword?: boolean;
+  googleSsoEnabled?: boolean;
+  hasLocalPassword?: boolean;
 }
+
+export type SessionUser = AuthUser;
 
 interface AuthMeResponse {
   mode?: AuthMode;
@@ -29,6 +34,9 @@ interface AuthMeResponse {
     role?: UserRole;
     subCompanyId?: string | null;
     mfaEnabled?: boolean;
+    mustChangePassword?: boolean;
+    googleSsoEnabled?: boolean;
+    hasLocalPassword?: boolean;
   } | null;
 }
 
@@ -126,6 +134,9 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
               role: rawUser.role,
               subCompanyId: rawUser.subCompanyId ?? null,
               mfaEnabled: rawUser.mfaEnabled,
+              mustChangePassword: rawUser.mustChangePassword,
+              googleSsoEnabled: rawUser.googleSsoEnabled,
+              hasLocalPassword: rawUser.hasLocalPassword,
             }
           : null;
 

@@ -197,6 +197,98 @@ Because `apps/web` proxies `/api/*` server-side to `API_INTERNAL_URL`, only the 
 
 ---
 
+## Configure Google Sign-In (OAuth 2.0 + PKCE) for Staging & Production
+
+Interstate Homes uses Authorization Code Flow with PKCE (`apps/api/src/services/google-oauth.ts`). Access is **always gated server-side** against the `users` allowlist (`google_sso_enabled = true` and `status = 'active'`), and unapproved Google sign-in attempts are logged to `google_access_requests` for Administrator review in `/admin`.
+
+### Step 1: Configure the OAuth Consent Screen
+1. In **Google Cloud Console → APIs & Services → OAuth consent screen** (or **Google Auth Platform → Branding / Audience**), select **User Type: `External`**.
+   - **Why `External` (and NOT `Internal`)**: `Internal` restricts Google Sign-In strictly to users inside a single Google Workspace organization. Subcontractors, external partners, or staff with `@gmail.com` or outside-domain Google accounts will be blocked by Google before reaching Interstate Homes unless `External` is selected. Interstate Homes enforces access control via the Admin Console allowlist (`google_sso_enabled`).
+2. Fill in the app branding details:
+   - **App name**: `Interstate Homes Portal`
+   - **User support email** & **Developer contact email**: your Interstate Homes admin email
+   - **Authorized domains**: `interstatehomes.com`
+3. Under **Data Access / Scopes**, add only the non-sensitive OpenID Connect scopes:
+   - `openid`
+   - `email` (`.../auth/userinfo.email`)
+   - `profile` (`.../auth/userinfo.profile`)
+4. **Publishing Status**:
+   - While testing Staging before full rollout, you can leave the consent screen in **Testing** and add approved tester emails under **Test users**, or publish to **In production** (since `openid`, `email`, and `profile` are non-sensitive scopes, publishing does not require Google's restricted-scope app review).
+
+### Step 2: Create Separate OAuth 2.0 Web Client IDs (Staging vs. Production)
+Create **two separate** OAuth 2.0 Client IDs under **APIs & Services → Credentials → Create Credentials → OAuth client ID → Application type: `Web application`** so Staging and Production credentials remain strictly isolated:
+
+1. **Staging Client** (`Interstate Homes Staging Web`):
+   - **Authorized JavaScript origins**:
+     - `https://staging.interstatehomes.com`
+   - **Authorized redirect URIs**:
+     - `https://staging.interstatehomes.com/api/auth/google/callback`
+   - *(For local development testing against `http://localhost:3000`, create a separate `Local Dev` OAuth client with `http://localhost:3000/api/auth/google/callback` instead of adding `localhost` to Production.)*
+
+2. **Production Client** (`Interstate Homes Production Web`):
+   - **Authorized JavaScript origins**:
+     - `https://interstatehomes.com`
+   - **Authorized redirect URIs**:
+     - `https://interstatehomes.com/api/auth/google/callback`
+
+Copy the generated **Client ID** and **Client Secret** for each environment.
+
+### Step 3: Create & Populate Secret Manager Secrets
+Create two US-regional (`us-west1`) Secret Manager secrets per environment and grant `roles/secretmanager.secretAccessor` to the corresponding API runtime service account (`interstate-api-staging` or `interstate-api-prod`):
+
+```powershell
+# 1. Create Staging Google OAuth secret shells and grant API SA access
+foreach ($secret in @("interstate-staging-google-client-id", "interstate-staging-google-client-secret")) {
+    gcloud secrets create $secret `
+      --replication-policy=user-managed `
+      --locations=us-west1 `
+      --project="<PROJECT_ID>" `
+      --quiet
+
+    gcloud secrets add-iam-policy-binding $secret `
+      --member="serviceAccount:interstate-api-staging@<PROJECT_ID>.iam.gserviceaccount.com" `
+      --role="roles/secretmanager.secretAccessor" `
+      --project="<PROJECT_ID>" `
+      --quiet
+}
+
+# 2. Populate Staging secret values (using Set-GcpSecretValue from above so no trailing newline is added)
+Set-GcpSecretValue -ProjectId "<PROJECT_ID>" -SecretName "interstate-staging-google-client-id"     -Value "<STAGING_GOOGLE_CLIENT_ID>"
+Set-GcpSecretValue -ProjectId "<PROJECT_ID>" -SecretName "interstate-staging-google-client-secret" -Value "<STAGING_GOOGLE_CLIENT_SECRET>"
+
+# 3. Repeat for Production ONLY when ready to promote to Production:
+foreach ($secret in @("interstate-prod-google-client-id", "interstate-prod-google-client-secret")) {
+    gcloud secrets create $secret `
+      --replication-policy=user-managed `
+      --locations=us-west1 `
+      --project="<PROJECT_ID>" `
+      --quiet
+
+    gcloud secrets add-iam-policy-binding $secret `
+      --member="serviceAccount:interstate-api-prod@<PROJECT_ID>.iam.gserviceaccount.com" `
+      --role="roles/secretmanager.secretAccessor" `
+      --project="<PROJECT_ID>" `
+      --quiet
+}
+
+Set-GcpSecretValue -ProjectId "<PROJECT_ID>" -SecretName "interstate-prod-google-client-id"     -Value "<PROD_GOOGLE_CLIENT_ID>"
+Set-GcpSecretValue -ProjectId "<PROJECT_ID>" -SecretName "interstate-prod-google-client-secret" -Value "<PROD_GOOGLE_CLIENT_SECRET>"
+```
+
+### Step 4: Wire Google OAuth Secrets into `cloudbuild.yaml`
+`cloudbuild.yaml` already sets `PUBLIC_APP_URL=${_CORS_ORIGIN}` and `CORS_ORIGIN=${_CORS_ORIGIN}` on `deploy-api` (which `apps/api` uses for password-reset links and default `/api/auth/google/callback` redirect URIs).
+
+Once the secrets exist and are populated for the target environment, append `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` to `--set-secrets` in the `deploy-api` step of `cloudbuild.yaml`:
+
+```yaml
+      - --set-secrets=DATABASE_URL=interstate-${_ENV}-database-url:latest,APP_ENCRYPTION_KEY=interstate-${_ENV}-app-encryption-key:latest,SESSION_SECRET=interstate-${_ENV}-session-secret:latest,DOCUSEAL_API_KEY=interstate-${_ENV}-docuseal-api-key:latest,RESEND_API_KEY=interstate-${_ENV}-resend-api-key:latest,GOOGLE_CLIENT_ID=interstate-${_ENV}-google-client-id:latest,GOOGLE_CLIENT_SECRET=interstate-${_ENV}-google-client-secret:latest
+```
+
+> [!NOTE]
+> Until `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are added to `--set-secrets`, Cloud Build deployments remain green with Google Sign-In disabled in `GET /api/auth/providers` (`googleEnabled: false`), while email/password + TOTP MFA + password reset continue to work normally.
+
+---
+
 ## Manual One-Off Build & Verification
 
 To test the full pipeline manually from your local checkout (supplying `COMMIT_SHA` explicitly):
