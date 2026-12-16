@@ -1,9 +1,16 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { X } from 'lucide-react';
-import { COST_CODES, canAccess } from '@interstate/shared';
-import { apiFetch, formatCurrencyExact } from '@/lib/api';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
+import { FileDown, Plus, Trash2, X } from 'lucide-react';
+import {
+  COST_CODES,
+  canAccess,
+  type PoKind,
+  type PoLineItem,
+  type PoSelectionItem,
+} from '@interstate/shared';
+import { apiFetch, downloadApiFile, formatCurrencyExact } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
 import { useRole } from '@/lib/role-context';
 import { ReauthModal } from '@/components/ReauthModal';
@@ -11,10 +18,19 @@ import { ReauthModal } from '@/components/ReauthModal';
 interface POItem {
   id: string;
   poNumber: string;
+  homeId: string;
   homeCode: string;
   costCode: string;
   costCodeName: string;
+  subCompanyId: string;
   subName: string;
+  quoteId?: string | null;
+  parentPoId?: string | null;
+  poKind?: PoKind;
+  poTitle?: string | null;
+  scheduledCompletion?: string | null;
+  selections?: PoSelectionItem[];
+  lineItems?: PoLineItem[];
   poType: 'subcontractor' | 'supplier';
   scopeSummary: string;
   planRevision: string;
@@ -41,6 +57,41 @@ interface SubOption {
   };
 }
 
+interface QuoteOption {
+  id: string;
+  homeId: string;
+  homeCode: string;
+  subCompanyId: string;
+  subName: string;
+  costCode: string;
+  costCodeName: string;
+  quotedTotalCents: number;
+  normalizedTotalCents?: number;
+  vendorQuoteNumber?: string | null;
+  exclusions?: string | null;
+  rounds?: Array<{
+    roundNumber: number;
+    actorType: string;
+    proposedTotalCents: number;
+    comment: string;
+  }>;
+}
+
+interface SelectionDraft {
+  category: string;
+  value: string;
+  notes: string;
+}
+
+interface LineItemDraft {
+  costCode: string;
+  costType: string;
+  description: string;
+  quantity: string;
+  unit: string;
+  unitCostDollars: string;
+}
+
 interface ApiErrorLike extends Error {
   status?: number;
   data?: {
@@ -54,7 +105,53 @@ const ISSUABLE_COST_CODES = COST_CODES.filter(
   (c) => !c.isInternalOnly && c.code !== '00' && c.isEstimateable
 );
 
-export default function PurchaseOrdersPage() {
+const PO_KIND_LABELS: Record<PoKind, string> = {
+  contract: 'Contract PO',
+  selection_release: '$0.00 Selection Release PO',
+  change_order: 'Change Order / Extra PO',
+};
+
+function computeLineItemUnitAndPriceCents(item: LineItemDraft): {
+  unitCostCents: number;
+  priceCents: number;
+} {
+  const qty = Number(item.quantity);
+  const unitCost = Number(item.unitCostDollars);
+  if (!Number.isFinite(qty) || qty < 0 || !Number.isFinite(unitCost)) {
+    return { unitCostCents: 0, priceCents: 0 };
+  }
+  const unitCostCents = Math.round(unitCost * 100);
+  const priceCents = Math.round(qty * unitCostCents);
+  return { unitCostCents, priceCents };
+}
+
+function computeLineItemPriceCents(item: LineItemDraft): number {
+  return computeLineItemUnitAndPriceCents(item).priceCents;
+}
+
+function renderPoKindBadge(poKind?: PoKind) {
+  if (poKind === 'selection_release') {
+    return (
+      <span className="inline-block text-[10px] font-display font-bold uppercase px-2 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] border border-[#FDE68A]">
+        Selection Release ($0.00)
+      </span>
+    );
+  }
+  if (poKind === 'change_order') {
+    return (
+      <span className="inline-block text-[10px] font-display font-bold uppercase px-2 py-0.5 rounded bg-[#DBEAFE] text-[#1D4ED8] border border-[#BFDBFE]">
+        Change Order
+      </span>
+    );
+  }
+  return null;
+}
+
+function PurchaseOrdersContent() {
+  const searchParams = useSearchParams();
+  const fromQuoteId = searchParams.get('fromQuoteId');
+  const consumedQuoteRef = useRef<string | null>(null);
+
   const { role, subCompanyId, authMode } = useRole();
   const canIssuePo = canAccess(role, 'pos:issue');
   const canSignApprover = canAccess(role, 'pos:sign_approver');
@@ -66,6 +163,7 @@ export default function PurchaseOrdersPage() {
     null
   );
   const [signingPoId, setSigningPoId] = useState<string | null>(null);
+  const [downloadingPoId, setDownloadingPoId] = useState<string | null>(null);
 
   // Reauth modal state for 401 ReauthRequired on signing
   const [reauthOpen, setReauthOpen] = useState(false);
@@ -78,10 +176,17 @@ export default function PurchaseOrdersPage() {
   const [loadingRefs, setLoadingRefs] = useState(false);
   const [issuing, setIssuing] = useState(false);
   const [issueError, setIssueError] = useState<{ text: string; reasons?: string[] } | null>(null);
+  const [selectionsDraft, setSelectionsDraft] = useState<SelectionDraft[]>([]);
+  const [lineItemsDraft, setLineItemsDraft] = useState<LineItemDraft[]>([]);
   const [issueForm, setIssueForm] = useState<{
     homeId: string;
     costCode: string;
     subId: string;
+    quoteId: string;
+    parentPoId: string;
+    poKind: PoKind;
+    poTitle: string;
+    scheduledCompletion: string;
     poType: 'subcontractor' | 'supplier';
     scopeSummary: string;
     totalDollars: string;
@@ -91,6 +196,11 @@ export default function PurchaseOrdersPage() {
     homeId: '',
     costCode: ISSUABLE_COST_CODES[0]?.code ?? '31',
     subId: '',
+    quoteId: '',
+    parentPoId: '',
+    poKind: 'contract',
+    poTitle: '',
+    scheduledCompletion: '',
     poType: 'subcontractor',
     scopeSummary: '',
     totalDollars: '',
@@ -140,43 +250,161 @@ export default function PurchaseOrdersPage() {
     };
   }, [loadPos]);
 
+  const loadReferenceData = useCallback(async () => {
+    const [homesRes, subsRes] = await Promise.all([
+      apiFetch<{ homes: HomeOption[] }>('/api/homes', { role, subCompanyId }),
+      apiFetch<{ subcontractors: SubOption[] }>('/api/subcontractors', { role, subCompanyId }),
+    ]);
+    const homeList = homesRes.homes ?? [];
+    const subList = subsRes.subcontractors ?? [];
+    setHomes(homeList);
+    setSubs(subList);
+    return { homeList, subList };
+  }, [role, subCompanyId]);
+
+  // Prefill from ?fromQuoteId=... on mount
+  useEffect(() => {
+    if (!fromQuoteId || !canIssuePo || consumedQuoteRef.current === fromQuoteId) {
+      return;
+    }
+    let cancelled = false;
+
+    const prefillFromQuote = async () => {
+      setShowIssueModal(true);
+      setIssueError(null);
+      setLoadingRefs(true);
+      try {
+        const [{ homeList, subList }, quotesRes] = await Promise.all([
+          loadReferenceData(),
+          apiFetch<{ quotes: QuoteOption[] }>('/api/quotes', { role, subCompanyId }),
+        ]);
+        if (cancelled) return;
+
+        consumedQuoteRef.current = fromQuoteId;
+        const quote = (quotesRes.quotes ?? []).find((q) => q.id === fromQuoteId);
+        if (!quote) {
+          setIssueError({
+            text: `Quote "${fromQuoteId}" was not found or is not accessible.`,
+          });
+          return;
+        }
+
+        const matchedHome = homeList.find((h) => h.id === quote.homeId);
+        const matchedSub = subList.find((s) => s.id === quote.subCompanyId);
+        const latestComment = quote.rounds?.[quote.rounds.length - 1]?.comment?.trim();
+        const scopeParts = [
+          latestComment || `Work per ${quote.costCodeName} quote ${quote.vendorQuoteNumber ?? quote.id}.`,
+          quote.exclusions ? `Exclusions: ${quote.exclusions}` : '',
+        ].filter(Boolean);
+        const quoteTotalCents = quote.normalizedTotalCents ?? quote.quotedTotalCents;
+
+        setSelectionsDraft([]);
+        setLineItemsDraft([]);
+        setIssueForm((prev) => ({
+          ...prev,
+          homeId: quote.homeId,
+          costCode: quote.costCode,
+          subId: quote.subCompanyId,
+          quoteId: quote.id,
+          parentPoId: '',
+          poKind: 'contract',
+          poTitle: quote.vendorQuoteNumber
+            ? `${quote.costCodeName} (Quote ${quote.vendorQuoteNumber})`
+            : `${quote.costCodeName} Contract PO`,
+          scheduledCompletion: '',
+          poType: matchedSub?.companyType === 'supplier' ? 'supplier' : 'subcontractor',
+          planRevision: matchedHome?.planRevision ?? prev.planRevision ?? 'Rev 1',
+          totalDollars: (quoteTotalCents / 100).toFixed(2),
+          scopeSummary: scopeParts.join('\n'),
+          splitScopeOverrideReason: '',
+        }));
+      } catch (err: unknown) {
+        if (!cancelled) {
+          consumedQuoteRef.current = fromQuoteId;
+          setIssueError({
+            text: err instanceof Error ? err.message : 'Failed to prefill PO from quote.',
+          });
+        }
+      } finally {
+        if (!cancelled) setLoadingRefs(false);
+      }
+    };
+
+    void prefillFromQuote();
+    return () => {
+      cancelled = true;
+    };
+  }, [fromQuoteId, canIssuePo, loadReferenceData, role, subCompanyId]);
+
   const canSignPo = (po: POItem): boolean =>
     (role === 'subcontractor' && po.status === 'pending_sub_signature') ||
     (canSignApprover && po.status === 'pending_approver_signature');
 
-  const openIssueModal = async () => {
-    setShowIssueModal(true);
+  const lineItemsTotalCents = useMemo(
+    () => lineItemsDraft.reduce((sum, item) => sum + computeLineItemPriceCents(item), 0),
+    [lineItemsDraft]
+  );
+
+  // Keep totalDollars synced automatically when lineItems exist or when poKind === 'selection_release'
+  useEffect(() => {
+    if (issueForm.poKind === 'selection_release') {
+      if (issueForm.totalDollars !== '0.00') {
+        setIssueForm((prev) => ({ ...prev, totalDollars: '0.00' }));
+      }
+      return;
+    }
+    if (lineItemsDraft.length > 0) {
+      const nextStr = (lineItemsTotalCents / 100).toFixed(2);
+      if (issueForm.totalDollars !== nextStr) {
+        setIssueForm((prev) => ({ ...prev, totalDollars: nextStr }));
+      }
+    }
+  }, [issueForm.poKind, issueForm.totalDollars, lineItemsDraft.length, lineItemsTotalCents]);
+
+  const parentPoOptions = useMemo(() => {
+    if (!issueForm.homeId) return pos;
+    const forHome = pos.filter((p) => p.homeId === issueForm.homeId);
+    return forHome.length > 0 ? forHome : pos;
+  }, [pos, issueForm.homeId]);
+
+  const resetIssueDraft = useCallback(() => {
     setIssueError(null);
+    setSelectionsDraft([]);
+    setLineItemsDraft([]);
+    setIssueForm((prev) => ({
+      ...prev,
+      quoteId: '',
+      parentPoId: '',
+      poKind: 'contract',
+      poTitle: '',
+      scheduledCompletion: '',
+      scopeSummary: '',
+      totalDollars: '',
+      splitScopeOverrideReason: '',
+    }));
+  }, []);
+
+  const closeIssueModal = () => {
+    setShowIssueModal(false);
+    resetIssueDraft();
+  };
+
+  const openIssueModal = async () => {
+    resetIssueDraft();
+    setShowIssueModal(true);
     setLoadingRefs(true);
     try {
-      const [homesRes, subsRes] = await Promise.all([
-        apiFetch<{ homes: HomeOption[] }>('/api/homes', { role, subCompanyId }),
-        apiFetch<{ subcontractors: SubOption[] }>('/api/subcontractors', { role, subCompanyId }),
-      ]);
-      const homeList = homesRes.homes ?? [];
-      const subList = subsRes.subcontractors ?? [];
-      setHomes(homeList);
-      setSubs(subList);
-
+      const { homeList, subList } = await loadReferenceData();
       const firstHome = homeList[0];
       const firstSub = subList[0];
-      setIssueForm((prev) => {
-        const nextHome =
-          prev.homeId && homeList.some((h) => h.id === prev.homeId)
-            ? homeList.find((h) => h.id === prev.homeId)
-            : firstHome;
-        const nextSub =
-          prev.subId && subList.some((s) => s.id === prev.subId)
-            ? subList.find((s) => s.id === prev.subId)
-            : firstSub;
-        return {
-          ...prev,
-          homeId: nextHome?.id ?? '',
-          planRevision: nextHome?.planRevision ?? prev.planRevision ?? 'Rev 1',
-          subId: nextSub?.id ?? '',
-          poType: nextSub?.companyType === 'supplier' ? 'supplier' : 'subcontractor',
-        };
-      });
+      setIssueForm((prev) => ({
+        ...prev,
+        homeId: firstHome?.id ?? '',
+        costCode: ISSUABLE_COST_CODES[0]?.code ?? '31',
+        planRevision: firstHome?.planRevision ?? 'Rev 1',
+        subId: firstSub?.id ?? '',
+        poType: firstSub?.companyType === 'supplier' ? 'supplier' : 'subcontractor',
+      }));
     } catch (err: unknown) {
       setIssueError({
         text: err instanceof Error ? err.message : 'Failed to load homes and vendors.',
@@ -186,9 +414,36 @@ export default function PurchaseOrdersPage() {
     }
   };
 
+  const handleAddSelection = () => {
+    setSelectionsDraft((prev) => [...prev, { category: '', value: '', notes: '' }]);
+  };
+
+  const handleRemoveSelection = (index: number) => {
+    setSelectionsDraft((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleAddLineItem = () => {
+    setLineItemsDraft((prev) => [
+      ...prev,
+      {
+        costCode: issueForm.costCode,
+        costType: issueForm.poType === 'supplier' ? 'Materials' : 'Subcontract',
+        description: '',
+        quantity: '1',
+        unit: 'LS',
+        unitCostDollars: issueForm.poKind === 'selection_release' ? '0.00' : '',
+      },
+    ]);
+  };
+
+  const handleRemoveLineItem = (index: number) => {
+    setLineItemsDraft((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
   const handleIssuePoSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const totalNum = Number(issueForm.totalDollars);
+    const isSelectionRelease = issueForm.poKind === 'selection_release';
+    const totalNum = isSelectionRelease ? 0 : Number(issueForm.totalDollars);
     if (!issueForm.homeId || !issueForm.subId) {
       setIssueError({ text: 'Select a home and a vendor.' });
       return;
@@ -201,6 +456,64 @@ export default function PurchaseOrdersPage() {
       setIssueError({ text: 'Provide a scope summary (at least 3 characters).' });
       return;
     }
+
+    const hasPartialSelection = selectionsDraft.some((s) => {
+      const hasCat = Boolean(s.category.trim());
+      const hasVal = Boolean(s.value.trim());
+      const hasNotes = Boolean(s.notes.trim());
+      return (hasCat || hasVal || hasNotes) && !(hasCat && hasVal);
+    });
+    if (hasPartialSelection) {
+      setIssueError({
+        text: 'Complete both Category and Value for each Finish Selection row (or remove incomplete rows).',
+      });
+      return;
+    }
+
+    const validSelections: PoSelectionItem[] = selectionsDraft
+      .filter((s) => s.category.trim() && s.value.trim())
+      .map((s) => ({
+        category: s.category.trim(),
+        value: s.value.trim(),
+        ...(s.notes.trim() ? { notes: s.notes.trim() } : {}),
+      }));
+
+    const hasPartialLineItem = lineItemsDraft.some((item) => {
+      const hasDesc = Boolean(item.description.trim());
+      const hasCost = Boolean(item.unitCostDollars.trim());
+      return !hasDesc && hasCost;
+    });
+    if (hasPartialLineItem) {
+      setIssueError({
+        text: 'Enter a Description for each PO Line Item (or remove empty rows).',
+      });
+      return;
+    }
+
+    const validLineItems: PoLineItem[] = lineItemsDraft
+      .filter((item) => item.description.trim())
+      .map((item) => {
+        const qty = Number(item.quantity);
+        const safeQty = Number.isFinite(qty) && qty >= 0 ? qty : 0;
+        const { unitCostCents, priceCents } = isSelectionRelease
+          ? { unitCostCents: 0, priceCents: 0 }
+          : computeLineItemUnitAndPriceCents(item);
+        return {
+          costCode: item.costCode || issueForm.costCode,
+          ...(item.costType.trim() ? { costType: item.costType.trim() } : {}),
+          description: item.description.trim(),
+          quantity: safeQty,
+          unit: item.unit.trim() || 'LS',
+          unitCostCents,
+          priceCents,
+        };
+      });
+
+    const resolvedTotalCents = isSelectionRelease
+      ? 0
+      : validLineItems.length > 0
+        ? validLineItems.reduce((sum, li) => sum + li.priceCents, 0)
+        : Math.round(totalNum * 100);
 
     setIssuing(true);
     setIssueError(null);
@@ -216,21 +529,26 @@ export default function PurchaseOrdersPage() {
           costCode: issueForm.costCode,
           subId: issueForm.subId,
           poType: issueForm.poType,
+          poKind: issueForm.poKind,
+          ...(issueForm.poTitle.trim() ? { poTitle: issueForm.poTitle.trim() } : {}),
+          ...(issueForm.scheduledCompletion
+            ? { scheduledCompletion: issueForm.scheduledCompletion }
+            : {}),
+          ...(issueForm.quoteId ? { quoteId: issueForm.quoteId } : {}),
+          ...(issueForm.poKind === 'change_order' && issueForm.parentPoId
+            ? { parentPoId: issueForm.parentPoId }
+            : {}),
+          selections: validSelections,
+          lineItems: validLineItems,
           scopeSummary: issueForm.scopeSummary.trim(),
-          totalCents: Math.round(totalNum * 100),
+          totalCents: resolvedTotalCents,
           planRevision: issueForm.planRevision.trim() || 'Rev 1',
           ...(issueForm.splitScopeOverrideReason.trim()
             ? { splitScopeOverrideReason: issueForm.splitScopeOverrideReason.trim() }
             : {}),
         }),
       });
-      setShowIssueModal(false);
-      setIssueForm((prev) => ({
-        ...prev,
-        scopeSummary: '',
-        totalDollars: '',
-        splitScopeOverrideReason: '',
-      }));
+      closeIssueModal();
       setAlert({
         type: 'ok',
         text: `Issued Purchase Order ${res.purchaseOrder.poNumber} for ${res.purchaseOrder.subName} (${formatCurrencyExact(
@@ -273,6 +591,24 @@ export default function PurchaseOrdersPage() {
         text: e.message,
         reasons: e.data?.blockingReasons?.map((r) => r.message),
       });
+    }
+  };
+
+  const handleDownloadPdf = async (po: POItem) => {
+    setAlert(null);
+    setDownloadingPoId(po.id);
+    try {
+      await downloadApiFile(`/api/purchase-orders/${po.id}/pdf`, `PO-${po.poNumber}.pdf`, {
+        role,
+        subCompanyId,
+      });
+    } catch (err: unknown) {
+      setAlert({
+        type: 'err',
+        text: err instanceof Error ? err.message : `Failed to download PDF for ${po.poNumber}.`,
+      });
+    } finally {
+      setDownloadingPoId(null);
     }
   };
 
@@ -333,8 +669,8 @@ export default function PurchaseOrdersPage() {
             Purchase Orders &amp; Subcontract Agreements
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 5.6 &amp; 8.2 — Subcontractor POs (referencing Master Subcontract Agreement) vs.
-            Supplier POs, compliance-gated with DocuSeal e-signature.
+            Section 5.6 &amp; 8.2 — Subcontractor POs, $0.00 Selection Releases, Change Orders, and
+            compliance-gated DocuSeal e-signature.
           </p>
         </div>
         {canIssuePo ? (
@@ -401,14 +737,18 @@ export default function PurchaseOrdersPage() {
             {pos.map((po) => {
               const eligibleToSign = canSignPo(po);
               const isSigning = signingPoId === po.id;
+              const isDownloading = downloadingPoId === po.id;
               return (
                 <article
                   key={po.id}
                   className="bg-white border border-[#E3E3DE] rounded-lg p-4 space-y-3"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="font-mono font-bold text-sm text-[#111111] break-all">
-                      {po.poNumber}
+                    <div className="space-y-1">
+                      <div className="font-mono font-bold text-sm text-[#111111] break-all">
+                        {po.poNumber}
+                      </div>
+                      {renderPoKindBadge(po.poKind)}
                     </div>
                     <span
                       className={`shrink-0 inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
@@ -425,6 +765,9 @@ export default function PurchaseOrdersPage() {
                     <div className="font-semibold text-[#111111]">
                       {po.homeCode} · {po.costCode} {po.costCodeName}
                     </div>
+                    {po.poTitle ? (
+                      <div className="text-[#3B3B38] font-medium">{po.poTitle}</div>
+                    ) : null}
 
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-[#111111]">{po.subName}</span>
@@ -453,26 +796,37 @@ export default function PurchaseOrdersPage() {
                     </div>
                   </div>
 
-                  {eligibleToSign ? (
+                  <div className="flex flex-col gap-2">
+                    {eligibleToSign ? (
+                      <button
+                        type="button"
+                        disabled={isSigning}
+                        onClick={() => void handleSign(po.id)}
+                        className="w-full min-h-[44px] flex items-center justify-center rounded-md bg-[#FCAE1A] text-xs text-[#111111] font-display font-bold hover:bg-[#111111] hover:text-white active:bg-[#111111] active:text-white disabled:opacity-60 transition-colors"
+                      >
+                        {isSigning
+                          ? 'Recording Signature…'
+                          : `E-Sign (${po.status === 'pending_sub_signature' ? 'Sub' : 'Approver'})`}
+                      </button>
+                    ) : po.status === 'fully_signed' ? (
+                      <div className="min-h-[40px] flex items-center justify-center rounded-md bg-[#DCFCE7] text-[#166534] text-xs font-display font-semibold">
+                        Certificate Stored
+                      </div>
+                    ) : (
+                      <div className="min-h-[40px] flex items-center justify-center rounded-md bg-[#F4F4F1] text-[#5F5F5A] text-xs font-medium">
+                        {renderWaitingLabel(po)}
+                      </div>
+                    )}
                     <button
                       type="button"
-                      disabled={isSigning}
-                      onClick={() => void handleSign(po.id)}
-                      className="w-full min-h-[44px] flex items-center justify-center rounded-md bg-[#FCAE1A] text-xs text-[#111111] font-display font-bold hover:bg-[#111111] hover:text-white active:bg-[#111111] active:text-white disabled:opacity-60 transition-colors"
+                      disabled={isDownloading}
+                      onClick={() => void handleDownloadPdf(po)}
+                      className="w-full min-h-[44px] flex items-center justify-center gap-1.5 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:border-[#111111] disabled:opacity-60 transition-colors"
                     >
-                      {isSigning
-                        ? 'Recording Signature…'
-                        : `E-Sign (${po.status === 'pending_sub_signature' ? 'Sub' : 'Approver'})`}
+                      <FileDown className="w-3.5 h-3.5" />
+                      {isDownloading ? 'Generating PDF…' : 'Download PO PDF'}
                     </button>
-                  ) : po.status === 'fully_signed' ? (
-                    <div className="min-h-[40px] flex items-center justify-center rounded-md bg-[#DCFCE7] text-[#166534] text-xs font-display font-semibold">
-                      Certificate Stored
-                    </div>
-                  ) : (
-                    <div className="min-h-[40px] flex items-center justify-center rounded-md bg-[#F4F4F1] text-[#5F5F5A] text-xs font-medium">
-                      {renderWaitingLabel(po)}
-                    </div>
-                  )}
+                  </div>
                 </article>
               );
             })}
@@ -484,47 +838,52 @@ export default function PurchaseOrdersPage() {
             ) : null}
           </div>
 
-          {/* Desktop 7-Column Table (md+) */}
+          {/* Desktop 6-Column Table (md+) */}
           <div className="hidden md:block bg-white border border-[#E3E3DE] rounded-lg overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-[#E3E3DE] bg-[#F4F4F1] text-[10px] font-display uppercase text-[#5F5F5A]">
-                    <th className="py-3 px-4">PO Number</th>
-                    <th className="py-3 px-3">Home / Code</th>
-                    <th className="py-3 px-3">Vendor &amp; Type</th>
-                    <th className="py-3 px-3">Master Agreement</th>
-                    <th className="py-3 px-3 text-right">Amount</th>
-                    <th className="py-3 px-3">E-Sign Status</th>
-                    <th className="py-3 px-4 text-right">Action</th>
+                    <th className="py-3 px-3 lg:px-4">PO Number</th>
+                    <th className="py-3 px-2.5 lg:px-3">Home / Code</th>
+                    <th className="py-3 px-2.5 lg:px-3">Vendor &amp; Type</th>
+                    <th className="py-3 px-2.5 lg:px-3 text-right">Amount</th>
+                    <th className="py-3 px-2.5 lg:px-3">E-Sign Status</th>
+                    <th className="py-3 px-3 lg:px-4 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E3E3DE]">
                   {pos.map((po) => {
                     const eligibleToSign = canSignPo(po);
                     const isSigning = signingPoId === po.id;
+                    const isDownloading = downloadingPoId === po.id;
                     return (
                       <tr key={po.id} className="hover:bg-[#F4F4F1]/40">
-                        <td className="py-3 px-4 font-mono font-bold text-[#111111] whitespace-nowrap">
-                          {po.poNumber}
+                        <td className="py-3 px-3 lg:px-4 whitespace-nowrap">
+                          <div className="font-mono font-bold text-[#111111]">{po.poNumber}</div>
+                          {po.poKind && po.poKind !== 'contract' ? (
+                            <div className="mt-1">{renderPoKindBadge(po.poKind)}</div>
+                          ) : null}
                         </td>
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-2.5 lg:px-3 min-w-0 break-words">
                           <div className="font-semibold text-[#111111]">{po.homeCode}</div>
                           <div className="text-[#5F5F5A]">
                             {po.costCode} {po.costCodeName}
                           </div>
+                          {po.poTitle ? (
+                            <div className="text-[11px] text-[#3B3B38] mt-0.5">{po.poTitle}</div>
+                          ) : null}
                         </td>
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-2.5 lg:px-3 min-w-0 break-words">
                           <div className="font-medium text-[#111111]">{po.subName}</div>
-                          <div className="text-[11px] text-[#5F5F5A] uppercase">{po.poType} PO</div>
+                          <div className="text-[11px] text-[#5F5F5A]">
+                            {po.poType.toUpperCase()} · {po.masterAgreementRef ?? 'Supplier Terms'}
+                          </div>
                         </td>
-                        <td className="py-3 px-3 text-[#3B3B38]">
-                          {po.masterAgreementRef ?? 'Supplier Terms'}
-                        </td>
-                        <td className="py-3 px-3 text-right tabular-nums font-semibold text-[#111111] whitespace-nowrap">
+                        <td className="py-3 px-2.5 lg:px-3 text-right tabular-nums font-semibold text-[#111111] whitespace-nowrap">
                           {formatCurrencyExact(po.totalCents)}
                         </td>
-                        <td className="py-3 px-3 whitespace-nowrap">
+                        <td className="py-3 px-2.5 lg:px-3">
                           <span
                             className={`inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full ${
                               po.status === 'fully_signed'
@@ -535,30 +894,49 @@ export default function PurchaseOrdersPage() {
                             {po.status.replaceAll('_', ' ')}
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {eligibleToSign ? (
+                        <td className="py-3 px-3 lg:px-4 text-right">
+                          <div className="flex flex-col xl:flex-row items-end xl:items-center justify-end gap-1.5">
                             <button
                               type="button"
-                              disabled={isSigning}
-                              onClick={() => void handleSign(po.id)}
-                              className="px-3 py-1.5 rounded bg-[#FCAE1A] text-[#111111] font-display font-bold hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors"
+                              disabled={isDownloading}
+                              onClick={() => void handleDownloadPdf(po)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-[#111111] font-display font-semibold hover:border-[#111111] disabled:opacity-60 transition-colors whitespace-nowrap"
+                              title="Download Purchase Order PDF"
                             >
-                              {isSigning
-                                ? 'Signing…'
-                                : `E-Sign (${po.status === 'pending_sub_signature' ? 'Sub' : 'Approver'})`}
+                              <FileDown className="w-3.5 h-3.5 shrink-0" />
+                              <span className="xl:hidden">{isDownloading ? 'PDF…' : 'PDF'}</span>
+                              <span className="hidden xl:inline">
+                                {isDownloading ? 'PDF…' : 'Download PO PDF'}
+                              </span>
                             </button>
-                          ) : po.status === 'fully_signed' ? (
-                            <span className="text-[#166534] font-semibold">Certificate Stored</span>
-                          ) : (
-                            <span className="text-[#5F5F5A]">{renderWaitingLabel(po)}</span>
-                          )}
+                            {eligibleToSign ? (
+                              <button
+                                type="button"
+                                disabled={isSigning}
+                                onClick={() => void handleSign(po.id)}
+                                className="px-2.5 py-1.5 rounded bg-[#FCAE1A] text-[#111111] font-display font-bold hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors whitespace-nowrap"
+                              >
+                                {isSigning
+                                  ? 'Signing…'
+                                  : `E-Sign (${po.status === 'pending_sub_signature' ? 'Sub' : 'Approver'})`}
+                              </button>
+                            ) : po.status === 'fully_signed' ? (
+                              <span className="text-[#166534] font-semibold text-[11px] whitespace-nowrap">
+                                Certificate Stored
+                              </span>
+                            ) : (
+                              <span className="text-[#5F5F5A] text-[11px]">
+                                {renderWaitingLabel(po)}
+                              </span>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
                   {pos.length === 0 && !loadError ? (
                     <tr>
-                      <td colSpan={7} className="py-8 px-4 text-center text-xs text-[#5F5F5A]">
+                      <td colSpan={6} className="py-8 px-4 text-center text-xs text-[#5F5F5A]">
                         No purchase orders issued yet.
                       </td>
                     </tr>
@@ -578,18 +956,25 @@ export default function PurchaseOrdersPage() {
           aria-modal="true"
           aria-labelledby="issue-po-modal-title"
         >
-          <div className="bg-white w-full sm:max-w-lg sm:rounded-xl rounded-t-xl border border-[#E3E3DE] shadow-xl max-h-[92dvh] overflow-y-auto">
-            <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-[#E3E3DE] sticky top-0 bg-white">
-              <h2
-                id="issue-po-modal-title"
-                className="text-sm font-display font-bold text-[#111111]"
-              >
-                Issue Purchase Order
-              </h2>
+          <div className="bg-white w-full sm:max-w-2xl sm:rounded-xl rounded-t-xl border border-[#E3E3DE] shadow-xl max-h-[92dvh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-[#E3E3DE] sticky top-0 bg-white z-10">
+              <div>
+                <h2
+                  id="issue-po-modal-title"
+                  className="text-sm font-display font-bold text-[#111111]"
+                >
+                  Issue Purchase Order
+                </h2>
+                {issueForm.quoteId ? (
+                  <p className="text-[11px] text-[#5F5F5A]">
+                    Prefilled from Quote <span className="font-mono">{issueForm.quoteId}</span>
+                  </p>
+                ) : null}
+              </div>
               <button
                 type="button"
                 aria-label="Close issue purchase order modal"
-                onClick={() => setShowIssueModal(false)}
+                onClick={closeIssueModal}
                 className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-md text-[#5F5F5A] hover:text-[#111111] hover:bg-[#F4F4F1]"
               >
                 <X className="w-4 h-4" />
@@ -612,6 +997,59 @@ export default function PurchaseOrdersPage() {
                 </div>
               ) : (
                 <>
+                  {/* PO Kind & Title */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-[#111111] mb-1">
+                        PO Kind
+                      </label>
+                      <select
+                        value={issueForm.poKind}
+                        onChange={(e) => {
+                          const nextKind = e.target.value as PoKind;
+                          setIssueForm((prev) => ({
+                            ...prev,
+                            poKind: nextKind,
+                            totalDollars:
+                              nextKind === 'selection_release' ? '0.00' : prev.totalDollars,
+                          }));
+                        }}
+                        className="w-full min-h-[44px] border border-[#E3E3DE] bg-white rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+                      >
+                        {(Object.keys(PO_KIND_LABELS) as PoKind[]).map((kind) => (
+                          <option key={kind} value={kind}>
+                            {PO_KIND_LABELS[kind]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-[#111111] mb-1">
+                        Scheduled Completion
+                      </label>
+                      <input
+                        type="date"
+                        value={issueForm.scheduledCompletion}
+                        onChange={(e) =>
+                          setIssueForm({ ...issueForm, scheduledCompletion: e.target.value })
+                        }
+                        className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-[#111111] mb-1">
+                      PO Title
+                    </label>
+                    <input
+                      value={issueForm.poTitle}
+                      onChange={(e) => setIssueForm({ ...issueForm, poTitle: e.target.value })}
+                      placeholder="e.g. Rough Framing Labor Contract / Interior Trim Selection Release"
+                      className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+                    />
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
                       <label className="block text-xs font-semibold text-[#111111] mb-1">
@@ -625,6 +1063,7 @@ export default function PurchaseOrdersPage() {
                           setIssueForm({
                             ...issueForm,
                             homeId: e.target.value,
+                            parentPoId: '',
                             planRevision: picked?.planRevision ?? issueForm.planRevision,
                           });
                         }}
@@ -655,6 +1094,41 @@ export default function PurchaseOrdersPage() {
                       />
                     </div>
                   </div>
+
+                  {issueForm.poKind === 'change_order' ? (
+                    <div>
+                      <label className="block text-xs font-semibold text-[#111111] mb-1">
+                        Parent PO (for Change Order)
+                      </label>
+                      <select
+                        value={issueForm.parentPoId}
+                        onChange={(e) => {
+                          const selectedParentId = e.target.value;
+                          const parent = pos.find((p) => p.id === selectedParentId);
+                          setIssueForm((prev) => ({
+                            ...prev,
+                            parentPoId: selectedParentId,
+                            ...(parent
+                              ? {
+                                  homeId: parent.homeId,
+                                  costCode: parent.costCode,
+                                  subId: parent.subCompanyId,
+                                  poType: parent.poType,
+                                }
+                              : {}),
+                          }));
+                        }}
+                        className="w-full min-h-[44px] border border-[#E3E3DE] bg-white rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+                      >
+                        <option value="">Select parent PO (optional)</option>
+                        {parentPoOptions.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.poNumber} — {p.costCode} {p.costCodeName} ({p.subName})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : null}
 
                   <div>
                     <label className="block text-xs font-semibold text-[#111111] mb-1">
@@ -726,21 +1200,255 @@ export default function PurchaseOrdersPage() {
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-[#111111] mb-1">
-                        Total Amount ($)
+                        Total Amount ($){' '}
+                        {issueForm.poKind === 'selection_release' ? (
+                          <span className="text-[11px] font-normal text-[#92400E]">
+                            (Locked at $0.00)
+                          </span>
+                        ) : lineItemsDraft.length > 0 ? (
+                          <span className="text-[11px] font-normal text-[#5F5F5A]">
+                            (Auto-summed from line items)
+                          </span>
+                        ) : null}
                       </label>
                       <input
                         type="number"
                         min={0}
                         step="0.01"
                         required
+                        disabled={
+                          issueForm.poKind === 'selection_release' || lineItemsDraft.length > 0
+                        }
                         placeholder="e.g. 21500.00"
-                        value={issueForm.totalDollars}
+                        value={
+                          issueForm.poKind === 'selection_release' ? '0.00' : issueForm.totalDollars
+                        }
                         onChange={(e) =>
                           setIssueForm({ ...issueForm, totalDollars: e.target.value })
                         }
-                        className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
+                        className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums disabled:bg-[#F4F4F1] disabled:text-[#5F5F5A]"
                       />
                     </div>
+                  </div>
+
+                  {/* Dynamic Finish Selections Builder */}
+                  <div className="border border-[#E3E3DE] rounded-lg p-3 space-y-2.5 bg-[#F9F9F7]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-display font-bold text-[#111111]">
+                          Finish Selections
+                        </div>
+                        <div className="text-[11px] text-[#5F5F5A]">
+                          Printed in Scope of Work as &lt;value&gt; : &lt;category&gt;
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleAddSelection}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111]"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add Selection
+                      </button>
+                    </div>
+
+                    {selectionsDraft.length === 0 ? (
+                      <div className="text-[11px] text-[#5F5F5A] italic">
+                        No finish selections added.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {selectionsDraft.map((sel, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white border border-[#E3E3DE] rounded-md p-2"
+                          >
+                            <input
+                              placeholder="Category (e.g. Cabinets)"
+                              value={sel.category}
+                              onChange={(e) =>
+                                setSelectionsDraft((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, category: e.target.value } : row
+                                  )
+                                )
+                              }
+                              className="sm:col-span-4 border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                            />
+                            <input
+                              placeholder="Value (e.g. White Oak Shaker)"
+                              value={sel.value}
+                              onChange={(e) =>
+                                setSelectionsDraft((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, value: e.target.value } : row
+                                  )
+                                )
+                              }
+                              className="sm:col-span-4 border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                            />
+                            <input
+                              placeholder="Notes (optional)"
+                              value={sel.notes}
+                              onChange={(e) =>
+                                setSelectionsDraft((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, notes: e.target.value } : row
+                                  )
+                                )
+                              }
+                              className="sm:col-span-3 border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Remove selection"
+                              onClick={() => handleRemoveSelection(idx)}
+                              className="sm:col-span-1 flex items-center justify-center p-1.5 text-[#991B1B] hover:bg-[#FEF2F2] rounded"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Dynamic PO Line Items Builder */}
+                  <div className="border border-[#E3E3DE] rounded-lg p-3 space-y-2.5 bg-[#F9F9F7]">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-display font-bold text-[#111111]">
+                          PO Line Items
+                        </div>
+                        <div className="text-[11px] text-[#5F5F5A]">
+                          Auto-computes line prices and PO total (optional; single summary row
+                          synthesized on PDF if empty).
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleAddLineItem}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111]"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add Line Item
+                      </button>
+                    </div>
+
+                    {lineItemsDraft.length === 0 ? (
+                      <div className="text-[11px] text-[#5F5F5A] italic">
+                        No itemized rows added; enter Total Amount above directly.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {lineItemsDraft.map((item, idx) => {
+                          const rowPriceCents =
+                            issueForm.poKind === 'selection_release'
+                              ? 0
+                              : computeLineItemPriceCents(item);
+                          return (
+                            <div
+                              key={idx}
+                              className="bg-white border border-[#E3E3DE] rounded-md p-2.5 space-y-2"
+                            >
+                              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                                <input
+                                  placeholder="Description"
+                                  value={item.description}
+                                  onChange={(e) =>
+                                    setLineItemsDraft((prev) =>
+                                      prev.map((row, i) =>
+                                        i === idx ? { ...row, description: e.target.value } : row
+                                      )
+                                    )
+                                  }
+                                  className="sm:col-span-8 border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                                />
+                                <input
+                                  placeholder="Cost Type (e.g. Subcontract)"
+                                  value={item.costType}
+                                  onChange={(e) =>
+                                    setLineItemsDraft((prev) =>
+                                      prev.map((row, i) =>
+                                        i === idx ? { ...row, costType: e.target.value } : row
+                                      )
+                                    )
+                                  }
+                                  className="sm:col-span-3 border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label="Remove line item"
+                                  onClick={() => handleRemoveLineItem(idx)}
+                                  className="sm:col-span-1 flex items-center justify-center p-1.5 text-[#991B1B] hover:bg-[#FEF2F2] rounded"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-12 gap-2 items-center">
+                                <div className="sm:col-span-3">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="0.01"
+                                    placeholder="Qty"
+                                    value={item.quantity}
+                                    onChange={(e) =>
+                                      setLineItemsDraft((prev) =>
+                                        prev.map((row, i) =>
+                                          i === idx ? { ...row, quantity: e.target.value } : row
+                                        )
+                                      )
+                                    }
+                                    className="w-full border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111] tabular-nums"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3">
+                                  <input
+                                    placeholder="Unit (LS, sq ft)"
+                                    value={item.unit}
+                                    onChange={(e) =>
+                                      setLineItemsDraft((prev) =>
+                                        prev.map((row, i) =>
+                                          i === idx ? { ...row, unit: e.target.value } : row
+                                        )
+                                      )
+                                    }
+                                    className="w-full border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111]"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3">
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    disabled={issueForm.poKind === 'selection_release'}
+                                    placeholder="Unit Cost ($)"
+                                    value={
+                                      issueForm.poKind === 'selection_release'
+                                        ? '0.00'
+                                        : item.unitCostDollars
+                                    }
+                                    onChange={(e) =>
+                                      setLineItemsDraft((prev) =>
+                                        prev.map((row, i) =>
+                                          i === idx
+                                            ? { ...row, unitCostDollars: e.target.value }
+                                            : row
+                                        )
+                                      )
+                                    }
+                                    className="w-full border border-[#E3E3DE] rounded px-2 py-1.5 text-xs text-[#111111] tabular-nums disabled:bg-[#F4F4F1]"
+                                  />
+                                </div>
+                                <div className="sm:col-span-3 text-right text-xs font-semibold tabular-nums text-[#111111]">
+                                  {formatCurrencyExact(rowPriceCents)}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -763,7 +1471,8 @@ export default function PurchaseOrdersPage() {
                     <label className="block text-xs font-semibold text-[#111111] mb-1">
                       Split-Scope Override Reason{' '}
                       <span className="font-normal text-[#5F5F5A]">
-                        (optional — required only for a second PO on the same home &amp; code)
+                        (optional — required only for a second contract PO on the same home &amp;
+                        code)
                       </span>
                     </label>
                     <input
@@ -781,7 +1490,7 @@ export default function PurchaseOrdersPage() {
               <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-2 border-t border-[#E3E3DE]">
                 <button
                   type="button"
-                  onClick={() => setShowIssueModal(false)}
+                  onClick={closeIssueModal}
                   className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:border-[#111111]"
                 >
                   Cancel
@@ -810,5 +1519,19 @@ export default function PurchaseOrdersPage() {
         title="Re-verify Password to E-Sign Purchase Order"
       />
     </div>
+  );
+}
+
+export default function PurchaseOrdersPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="bg-white border border-[#E3E3DE] rounded-lg px-4 py-10 text-center text-xs text-[#5F5F5A]">
+          Loading purchase orders…
+        </div>
+      }
+    >
+      <PurchaseOrdersContent />
+    </Suspense>
   );
 }

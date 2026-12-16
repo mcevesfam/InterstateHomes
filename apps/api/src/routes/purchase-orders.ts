@@ -10,16 +10,22 @@ import {
   formatPoNumber,
   type ComplianceDocRecord,
   type ComplianceDocType,
+  type PoKind,
+  type PoLineItem,
+  type PoPdfData,
+  type PoSelectionItem,
 } from '@interstate/shared';
-import { demoStore } from '../data/demo-store.js';
+import { demoStore, type DemoPurchaseOrder } from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
 import {
   complianceDocuments,
   costCodes,
   homes,
   purchaseOrders,
+  quotes,
   subCompanies,
   subContacts,
+  subdivisions,
   systemSettings,
 } from '../db/schema/index.js';
 import {
@@ -29,6 +35,70 @@ import {
 } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
 import { createPoDocuSealSubmission } from '../services/docuseal.js';
+import { generatePurchaseOrderPdf } from '../services/pdf-generator.js';
+
+function serializeDemoPo(p: DemoPurchaseOrder) {
+  return {
+    id: p.id,
+    poNumber: p.poNumber,
+    homeId: p.homeId,
+    homeCode: p.homeCode,
+    costCode: p.costCode,
+    costCodeName: p.costCodeName,
+    subCompanyId: p.subCompanyId,
+    subName: p.subName,
+    quoteId: p.quoteId ?? null,
+    parentPoId: p.parentPoId ?? null,
+    poKind: (p.poKind ?? 'contract') as PoKind,
+    poTitle: p.poTitle ?? null,
+    scheduledCompletion: p.scheduledCompletion ?? null,
+    selections: p.selections ?? [],
+    lineItems: p.lineItems ?? [],
+    poType: p.poType,
+    scopeSummary: p.scopeSummary,
+    planRevision: p.planRevision,
+    totalCents: p.totalCents,
+    masterAgreementRef: p.masterAgreementRef,
+    status: p.status,
+    docusealSubmissionId: p.docusealSubmissionId,
+    subSignedAt: p.subSignedAt,
+    approverSignedAt: p.approverSignedAt,
+  };
+}
+
+function serializePgPo(
+  p: typeof purchaseOrders.$inferSelect,
+  homeCode: string,
+  costCodeName: string,
+  subName: string
+) {
+  return {
+    id: p.id,
+    poNumber: p.poNumber,
+    homeId: p.homeId,
+    homeCode,
+    costCode: p.costCode,
+    costCodeName,
+    subCompanyId: p.subCompanyId,
+    subName,
+    quoteId: p.quoteId ?? null,
+    parentPoId: p.parentPoId ?? null,
+    poKind: (p.poKind ?? 'contract') as PoKind,
+    poTitle: p.poTitle ?? null,
+    scheduledCompletion: p.scheduledCompletion ?? null,
+    selections: (p.selectionsJson ?? []) as PoSelectionItem[],
+    lineItems: (p.lineItemsJson ?? []) as PoLineItem[],
+    poType: p.poType,
+    scopeSummary: p.scopeSummary,
+    planRevision: p.planRevision,
+    totalCents: p.totalCents,
+    masterAgreementRef: p.masterAgreementRef,
+    status: p.status,
+    docusealSubmissionId: p.docusealSubmissionId ?? '',
+    subSignedAt: p.subSignedAt ? p.subSignedAt.toISOString() : null,
+    approverSignedAt: p.approverSignedAt ? p.approverSignedAt.toISOString() : null,
+  };
+}
 
 export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
   app.get('/api/purchase-orders', { schema: { tags: ['Purchase Orders'] } }, async (request, reply) => {
@@ -43,16 +113,18 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           return { purchaseOrders: [] };
         }
         return {
-          purchaseOrders: demoStore.purchaseOrders.filter(
-            (p) =>
-              p.subCompanyId === request.actor.subCompanyId &&
-              !INTERNAL_ONLY_COST_CODES.has(p.costCode)
-          ),
+          purchaseOrders: demoStore.purchaseOrders
+            .filter(
+              (p) =>
+                p.subCompanyId === request.actor.subCompanyId &&
+                !INTERNAL_ONLY_COST_CODES.has(p.costCode)
+            )
+            .map(serializeDemoPo),
         };
       }
-      const pos = demoStore.purchaseOrders.filter(
-        (p) => canSeeInternal || !INTERNAL_ONLY_COST_CODES.has(p.costCode)
-      );
+      const pos = demoStore.purchaseOrders
+        .filter((p) => canSeeInternal || !INTERNAL_ONLY_COST_CODES.has(p.costCode))
+        .map(serializeDemoPo);
       return { purchaseOrders: pos };
     }
 
@@ -87,27 +159,260 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
     );
 
     return {
-      purchaseOrders: visibleRows.map((p) => ({
-        id: p.id,
-        poNumber: p.poNumber,
-        homeId: p.homeId,
-        homeCode: homeMap.get(p.homeId) ?? p.homeId,
-        costCode: p.costCode,
-        costCodeName: codeMap.get(p.costCode) ?? p.costCode,
-        subCompanyId: p.subCompanyId,
-        subName: subMap.get(p.subCompanyId) ?? p.subCompanyId,
-        poType: p.poType,
-        scopeSummary: p.scopeSummary,
-        planRevision: p.planRevision,
-        totalCents: p.totalCents,
-        masterAgreementRef: p.masterAgreementRef,
-        status: p.status,
-        docusealSubmissionId: p.docusealSubmissionId ?? '',
-        subSignedAt: p.subSignedAt ? p.subSignedAt.toISOString() : null,
-        approverSignedAt: p.approverSignedAt ? p.approverSignedAt.toISOString() : null,
-      })),
+      purchaseOrders: visibleRows.map((p) =>
+        serializePgPo(
+          p,
+          homeMap.get(p.homeId) ?? p.homeId,
+          codeMap.get(p.costCode) ?? p.costCode,
+          subMap.get(p.subCompanyId) ?? p.subCompanyId
+        )
+      ),
     };
   });
+
+  app.get('/api/purchase-orders/:id', { schema: { tags: ['Purchase Orders'] } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (request.actor.role === 'homeowner') {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    const canSeeInternal = canAccess(request.actor.role, 'financials:view_internal');
+
+    if (isUsingDemoStore()) {
+      const po = demoStore.purchaseOrders.find((p) => p.id === id);
+      if (!po) return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+      if (
+        request.actor.role === 'subcontractor' &&
+        (!request.actor.subCompanyId || po.subCompanyId !== request.actor.subCompanyId)
+      ) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+      if (!canSeeInternal && INTERNAL_ONLY_COST_CODES.has(po.costCode)) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+      return { purchaseOrder: serializeDemoPo(po) };
+    }
+
+    if (!isValidUuid(id)) {
+      return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+    }
+
+    const db = getDb();
+    const [po] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, id)).limit(1);
+    if (!po) return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+
+    if (
+      request.actor.role === 'subcontractor' &&
+      (!request.actor.subCompanyId || po.subCompanyId !== request.actor.subCompanyId)
+    ) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+    if (!canSeeInternal && INTERNAL_ONLY_COST_CODES.has(po.costCode)) {
+      return reply.status(403).send({ error: 'Forbidden' });
+    }
+
+    const [[home], [sub], [cc]] = await Promise.all([
+      db.select({ homeCode: homes.homeCode }).from(homes).where(eq(homes.id, po.homeId)).limit(1),
+      db
+        .select({ legalName: subCompanies.legalName })
+        .from(subCompanies)
+        .where(eq(subCompanies.id, po.subCompanyId))
+        .limit(1),
+      db.select({ name: costCodes.name }).from(costCodes).where(eq(costCodes.code, po.costCode)).limit(1),
+    ]);
+
+    return {
+      purchaseOrder: serializePgPo(
+        po,
+        home?.homeCode ?? po.homeId,
+        cc?.name ?? po.costCode,
+        sub?.legalName ?? po.subCompanyId
+      ),
+    };
+  });
+
+  app.get(
+    '/api/purchase-orders/:id/pdf',
+    {
+      schema: {
+        tags: ['Purchase Orders'],
+        summary: 'Generate and stream the Purchase Order PDF',
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const isStaffAllowed =
+        canAccess(request.actor.role, 'budgets:view') ||
+        canAccess(request.actor.role, 'pos:issue') ||
+        canAccess(request.actor.role, 'pos:sign_approver');
+      const isSubRole = request.actor.role === 'subcontractor';
+
+      if (!isStaffAllowed && !isSubRole) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+
+      const canSeeInternal = canAccess(request.actor.role, 'financials:view_internal');
+
+      if (isUsingDemoStore()) {
+        const po = demoStore.purchaseOrders.find((p) => p.id === id);
+        if (!po) {
+          return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+        }
+        if (!isStaffAllowed && (!request.actor.subCompanyId || po.subCompanyId !== request.actor.subCompanyId)) {
+          return reply.status(403).send({ error: 'Forbidden' });
+        }
+        if (!canSeeInternal && INTERNAL_ONLY_COST_CODES.has(po.costCode)) {
+          return reply.status(403).send({ error: 'Forbidden' });
+        }
+
+        const home = demoStore.homes.find((h) => h.id === po.homeId);
+        const sub = demoStore.subcontractors.find((s) => s.id === po.subCompanyId);
+        const cc = COST_CODE_MAP.get(po.costCode);
+        const parentPo = po.parentPoId
+          ? demoStore.purchaseOrders.find((p) => p.id === po.parentPoId)
+          : undefined;
+        const quote = po.quoteId ? demoStore.quotes.find((q) => q.id === po.quoteId) : undefined;
+
+        const pdfData: PoPdfData = {
+          poNumber: po.poNumber,
+          poKind: (po.poKind ?? 'contract') as PoKind,
+          poType: po.poType,
+          poTitle: po.poTitle ?? null,
+          status: po.status,
+          planRevision: po.planRevision,
+          issuedAt: po.subSignedAt ?? home?.createdAt ?? new Date().toISOString(),
+          scheduledCompletion: po.scheduledCompletion ?? null,
+          masterAgreementRef: po.masterAgreementRef ?? null,
+          parentPoNumber: parentPo?.poNumber ?? null,
+          quoteReference: quote ? quote.vendorQuoteNumber ?? quote.id : null,
+          homeCode: home?.homeCode ?? po.homeCode,
+          subdivisionName:
+            home?.subdivisionName ??
+            (home ? demoStore.helper.getSubdivisionName(home.subdivisionCode) : ''),
+          lot: home?.lot ?? '',
+          address: home?.address ?? '',
+          planName: home?.planName ?? '',
+          elevation: home?.elevation ?? null,
+          modelName: home?.modelName ?? null,
+          parcelNumber: home?.parcelNumber ?? null,
+          vendorName: sub?.legalName ?? po.subName,
+          vendorAddress: null,
+          vendorPhone: sub?.mainPhone ?? null,
+          vendorContactName: sub?.primaryContactName ?? null,
+          vendorContactEmail: sub?.primaryContactEmail ?? null,
+          costCode: po.costCode,
+          costCodeName: cc?.name ?? po.costCodeName,
+          scopeSummary: po.scopeSummary,
+          totalCents: po.totalCents,
+          selections: po.selections ?? [],
+          lineItems: po.lineItems ?? [],
+          subSignedAt: po.subSignedAt,
+          approverSignedAt: po.approverSignedAt,
+          approverName: null,
+        };
+
+        const pdfBytes = await generatePurchaseOrderPdf(pdfData);
+        const safePoFile = po.poNumber.replace(/[^A-Za-z0-9._-]/g, '_');
+        return reply
+          .header('Content-Type', 'application/pdf')
+          .header('Content-Disposition', `inline; filename="PO-${safePoFile}.pdf"`)
+          .send(Buffer.from(pdfBytes));
+      }
+
+      // Postgres mode
+      if (!isValidUuid(id)) {
+        return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+      }
+      const db = getDb();
+      const [po] = await db.select().from(purchaseOrders).where(eq(purchaseOrders.id, id)).limit(1);
+      if (!po) {
+        return reply.status(404).send({ error: 'PurchaseOrderNotFound' });
+      }
+      if (!isStaffAllowed && (!request.actor.subCompanyId || po.subCompanyId !== request.actor.subCompanyId)) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+      if (!canSeeInternal && INTERNAL_ONLY_COST_CODES.has(po.costCode)) {
+        return reply.status(403).send({ error: 'Forbidden' });
+      }
+
+      const [[home], [sub], contacts, [cc], parentPoRows, quoteRows] = await Promise.all([
+        db.select().from(homes).where(eq(homes.id, po.homeId)).limit(1),
+        db.select().from(subCompanies).where(eq(subCompanies.id, po.subCompanyId)).limit(1),
+        db.select().from(subContacts).where(eq(subContacts.subCompanyId, po.subCompanyId)),
+        db.select().from(costCodes).where(eq(costCodes.code, po.costCode)).limit(1),
+        po.parentPoId
+          ? db
+              .select({ poNumber: purchaseOrders.poNumber })
+              .from(purchaseOrders)
+              .where(eq(purchaseOrders.id, po.parentPoId))
+              .limit(1)
+          : Promise.resolve([]),
+        po.quoteId
+          ? db
+              .select({ id: quotes.id, vendorQuoteNumber: quotes.vendorQuoteNumber })
+              .from(quotes)
+              .where(eq(quotes.id, po.quoteId))
+              .limit(1)
+          : Promise.resolve([]),
+      ]);
+
+      let subdivisionName = home?.subdivisionCode ?? '';
+      if (home?.subdivisionCode) {
+        const [subdiv] = await db
+          .select({ name: subdivisions.name })
+          .from(subdivisions)
+          .where(eq(subdivisions.code, home.subdivisionCode))
+          .limit(1);
+        if (subdiv?.name) subdivisionName = subdiv.name;
+      }
+
+      const primaryContact = contacts.find((c) => c.isSigner) ?? contacts[0];
+      const parentPo = parentPoRows[0];
+      const quote = quoteRows[0];
+
+      const pdfData: PoPdfData = {
+        poNumber: po.poNumber,
+        poKind: (po.poKind ?? 'contract') as PoKind,
+        poType: po.poType as 'subcontractor' | 'supplier',
+        poTitle: po.poTitle ?? null,
+        status: po.status,
+        planRevision: po.planRevision,
+        issuedAt: po.createdAt.toISOString(),
+        scheduledCompletion: po.scheduledCompletion ?? null,
+        masterAgreementRef: po.masterAgreementRef ?? null,
+        parentPoNumber: parentPo?.poNumber ?? null,
+        quoteReference: quote ? quote.vendorQuoteNumber ?? quote.id : null,
+        homeCode: home?.homeCode ?? po.homeId,
+        subdivisionName,
+        lot: home?.lot ?? '',
+        address: home?.address ?? '',
+        planName: home?.planName ?? '',
+        elevation: home?.elevation ?? null,
+        modelName: home?.modelName ?? null,
+        parcelNumber: home?.parcelNumber ?? null,
+        vendorName: sub?.legalName ?? po.subCompanyId,
+        vendorAddress: sub?.address ?? null,
+        vendorPhone: sub?.mainPhone ?? null,
+        vendorContactName: primaryContact?.fullName ?? null,
+        vendorContactEmail: primaryContact?.email ?? null,
+        costCode: po.costCode,
+        costCodeName: cc?.name ?? po.costCode,
+        scopeSummary: po.scopeSummary,
+        totalCents: po.totalCents,
+        selections: (po.selectionsJson ?? []) as PoSelectionItem[],
+        lineItems: (po.lineItemsJson ?? []) as PoLineItem[],
+        subSignedAt: po.subSignedAt ? po.subSignedAt.toISOString() : null,
+        approverSignedAt: po.approverSignedAt ? po.approverSignedAt.toISOString() : null,
+        approverName: null,
+      };
+
+      const pdfBytes = await generatePurchaseOrderPdf(pdfData);
+      const safePoFile = po.poNumber.replace(/[^A-Za-z0-9._-]/g, '_');
+      return reply
+        .header('Content-Type', 'application/pdf')
+        .header('Content-Disposition', `inline; filename="PO-${safePoFile}.pdf"`)
+        .send(Buffer.from(pdfBytes));
+    }
+  );
 
   app.post(
     '/api/purchase-orders',
@@ -124,6 +429,21 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
       }
       const d = parsed.data;
+      const effectiveTotalCents = d.poKind === 'selection_release' ? 0 : d.totalCents;
+      const normalizedLineItems: PoLineItem[] =
+        d.poKind === 'selection_release'
+          ? d.lineItems.map((li) => ({ ...li, unitCostCents: 0, priceCents: 0 }))
+          : d.lineItems;
+
+      if (d.poKind !== 'selection_release' && normalizedLineItems.length > 0) {
+        const lineItemsSum = normalizedLineItems.reduce((sum, li) => sum + li.priceCents, 0);
+        if (lineItemsSum !== effectiveTotalCents) {
+          return reply.status(400).send({
+            error: 'LineItemsTotalMismatch',
+            message: `Line items sum (${lineItemsSum} cents) does not match PO totalCents (${effectiveTotalCents} cents).`,
+          });
+        }
+      }
 
       // Reject non-estimateable "00" and internal-only cost codes on POs (SOW Section 7 & 9)
       if (d.costCode === '00' || INTERNAL_ONLY_COST_CODES.has(d.costCode)) {
@@ -139,6 +459,45 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         const cc = COST_CODE_MAP.get(d.costCode);
         if (!home || !sub || !cc) {
           return reply.status(404).send({ error: 'ReferencedEntityNotFound' });
+        }
+
+        if (d.quoteId) {
+          const quote = demoStore.quotes.find((q) => q.id === d.quoteId);
+          if (!quote) {
+            return reply.status(404).send({ error: 'QuoteNotFound' });
+          }
+          if (quote.homeId !== home.id) {
+            return reply.status(422).send({
+              error: 'QuoteHomeMismatch',
+              message: `Quote ${quote.id} belongs to home ${quote.homeCode}, not ${home.homeCode}.`,
+            });
+          }
+          if (quote.subCompanyId !== sub.id) {
+            return reply.status(422).send({
+              error: 'QuoteVendorMismatch',
+              message: `Quote ${quote.id} belongs to ${quote.subName}, not ${sub.legalName}.`,
+            });
+          }
+          const matchesSplit = (quote.costCodeSplits ?? []).some((s) => s.costCode === d.costCode);
+          if (quote.costCode !== d.costCode && !matchesSplit) {
+            return reply.status(422).send({
+              error: 'QuoteCostCodeMismatch',
+              message: `Quote ${quote.id} is for cost code ${quote.costCode}, not ${d.costCode}.`,
+            });
+          }
+        }
+
+        if (d.parentPoId) {
+          const parentPo = demoStore.purchaseOrders.find((p) => p.id === d.parentPoId);
+          if (!parentPo) {
+            return reply.status(404).send({ error: 'ParentPoNotFound' });
+          }
+          if (parentPo.homeId !== home.id) {
+            return reply.status(422).send({
+              error: 'ParentPoHomeMismatch',
+              message: `Parent PO ${parentPo.poNumber} does not belong to ${home.homeCode}.`,
+            });
+          }
         }
 
         // Prevent compliance gate bypass via client-controlled poType
@@ -158,7 +517,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           });
         }
 
-        // Section 8.2 & Rule 4: Block PO if any required compliance document is missing/expired
+        // Section 8.2 & Rule 4: Block PO if any required compliance document is missing/expired (applies to ALL PO kinds)
         const compliance = checkSubComplianceForPO(
           { status: sub.status, hasVehiclesOnSite: sub.hasVehiclesOnSite },
           sub.complianceDocs,
@@ -181,7 +540,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
             entityId: sub.id,
             homeId: home.id,
             ipAddress: request.ip,
-            afterValues: { costCode: d.costCode, blockingReasons: compliance.blockingReasons },
+            afterValues: { costCode: d.costCode, poKind: d.poKind, blockingReasons: compliance.blockingReasons },
           });
           return reply.status(422).send({
             error: 'ComplianceBlocked',
@@ -194,7 +553,18 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         const existingSameCode = demoStore.purchaseOrders.filter(
           (p) => p.homeId === home.id && p.costCode === d.costCode
         );
-        const existingSameType = existingSameCode.filter((p) => p.poType === d.poType);
+        const existingSameType =
+          d.poKind === 'selection_release'
+            ? []
+            : existingSameCode.filter((p) => {
+                if ((p.poKind ?? 'contract') === 'selection_release') return false;
+                if (p.poType !== d.poType) return false;
+                if (d.poKind === 'change_order') {
+                  if (d.parentPoId && p.id === d.parentPoId) return false;
+                  if (p.subCompanyId === sub.id) return false;
+                }
+                return true;
+              });
         if (existingSameType.length > 0 && !d.splitScopeOverrideReason?.trim()) {
           return reply.status(422).send({
             error: 'SplitScopeOverrideRequired',
@@ -211,7 +581,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
 
         const docuseal = await createPoDocuSealSubmission({
           poNumber,
-          documentTitle: `${poNumber} — ${cc.name}`,
+          documentTitle: `${poNumber} - ${cc.name}`,
           subSignerName: sub.primaryContactName,
           subSignerEmail: sub.primaryContactEmail,
           approverName: request.actor.fullName,
@@ -220,10 +590,11 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
             d.poType === 'subcontractor'
               ? `MSA v${demoStore.settings.currentMasterAgreementVersion}`
               : 'Supplier Terms',
-          totalCents: d.totalCents,
+          totalCents: effectiveTotalCents,
+          poKind: d.poKind,
         });
 
-        const newPo = {
+        const newPo: DemoPurchaseOrder = {
           id: `po-${poNumber.toLowerCase()}`,
           poNumber,
           homeId: home.id,
@@ -232,10 +603,17 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           costCodeName: cc.name,
           subCompanyId: sub.id,
           subName: sub.legalName,
+          quoteId: d.quoteId ?? null,
+          parentPoId: d.parentPoId ?? null,
+          poKind: d.poKind,
+          poTitle: d.poTitle?.trim() || null,
+          scheduledCompletion: d.scheduledCompletion ?? null,
+          selections: d.selections,
+          lineItems: normalizedLineItems,
           poType: d.poType,
           scopeSummary: d.scopeSummary,
           planRevision: d.planRevision,
-          totalCents: d.totalCents,
+          totalCents: effectiveTotalCents,
           masterAgreementRef:
             d.poType === 'subcontractor'
               ? `MSA v${demoStore.settings.currentMasterAgreementVersion}`
@@ -257,42 +635,121 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           ipAddress: request.ip,
           afterValues: {
             poNumber,
+            poKind: d.poKind,
             poType: d.poType,
-            totalCents: d.totalCents,
+            totalCents: effectiveTotalCents,
+            quoteId: d.quoteId ?? null,
+            parentPoId: d.parentPoId ?? null,
             splitScopeOverrideReason: d.splitScopeOverrideReason ?? null,
           },
         });
 
-        return reply.status(201).send({ purchaseOrder: newPo, docuseal });
+        return reply.status(201).send({ purchaseOrder: serializeDemoPo(newPo), docuseal });
       }
 
       // Postgres mode
       if (!isValidUuid(d.homeId) || !isValidUuid(d.subId)) {
         return reply.status(404).send({ error: 'ReferencedEntityNotFound' });
       }
+      if (d.quoteId && !isValidUuid(d.quoteId)) {
+        return reply.status(404).send({ error: 'QuoteNotFound' });
+      }
+      if (d.parentPoId && !isValidUuid(d.parentPoId)) {
+        return reply.status(404).send({ error: 'ParentPoNotFound' });
+      }
 
       const db = getDb();
-      const [[home], [sub], [cc], docs, contacts, [settingsRow], existingPos] = await Promise.all([
-        db.select().from(homes).where(eq(homes.id, d.homeId)).limit(1),
-        db.select().from(subCompanies).where(eq(subCompanies.id, d.subId)).limit(1),
-        db.select().from(costCodes).where(eq(costCodes.code, d.costCode)).limit(1),
-        db
-          .select()
-          .from(complianceDocuments)
-          .where(eq(complianceDocuments.subCompanyId, d.subId))
-          .orderBy(desc(complianceDocuments.receivedAt)),
-        db.select().from(subContacts).where(eq(subContacts.subCompanyId, d.subId)),
-        db.select().from(systemSettings).where(eq(systemSettings.id, 'default')).limit(1),
-        db
-          .select({ id: purchaseOrders.id, poType: purchaseOrders.poType, status: purchaseOrders.status })
-          .from(purchaseOrders)
-          .where(
-            and(eq(purchaseOrders.homeId, d.homeId), eq(purchaseOrders.costCode, d.costCode))
-          ),
-      ]);
+      const [[home], [sub], [cc], docs, contacts, [settingsRow], existingPos, quoteRows, parentPoRows] =
+        await Promise.all([
+          db.select().from(homes).where(eq(homes.id, d.homeId)).limit(1),
+          db.select().from(subCompanies).where(eq(subCompanies.id, d.subId)).limit(1),
+          db.select().from(costCodes).where(eq(costCodes.code, d.costCode)).limit(1),
+          db
+            .select()
+            .from(complianceDocuments)
+            .where(eq(complianceDocuments.subCompanyId, d.subId))
+            .orderBy(desc(complianceDocuments.receivedAt)),
+          db.select().from(subContacts).where(eq(subContacts.subCompanyId, d.subId)),
+          db.select().from(systemSettings).where(eq(systemSettings.id, 'default')).limit(1),
+          db
+            .select({
+              id: purchaseOrders.id,
+              poType: purchaseOrders.poType,
+              poKind: purchaseOrders.poKind,
+              status: purchaseOrders.status,
+              subCompanyId: purchaseOrders.subCompanyId,
+            })
+            .from(purchaseOrders)
+            .where(
+              and(eq(purchaseOrders.homeId, d.homeId), eq(purchaseOrders.costCode, d.costCode))
+            ),
+          d.quoteId
+            ? db
+                .select({
+                  id: quotes.id,
+                  homeId: quotes.homeId,
+                  subCompanyId: quotes.subCompanyId,
+                  costCode: quotes.costCode,
+                  costCodeSplitsJson: quotes.costCodeSplitsJson,
+                })
+                .from(quotes)
+                .where(eq(quotes.id, d.quoteId))
+                .limit(1)
+            : Promise.resolve([]),
+          d.parentPoId
+            ? db
+                .select({
+                  id: purchaseOrders.id,
+                  homeId: purchaseOrders.homeId,
+                  poNumber: purchaseOrders.poNumber,
+                })
+                .from(purchaseOrders)
+                .where(eq(purchaseOrders.id, d.parentPoId))
+                .limit(1)
+            : Promise.resolve([]),
+        ]);
 
       if (!home || !sub || !cc) {
         return reply.status(404).send({ error: 'ReferencedEntityNotFound' });
+      }
+
+      if (d.quoteId) {
+        const quote = quoteRows[0];
+        if (!quote) {
+          return reply.status(404).send({ error: 'QuoteNotFound' });
+        }
+        if (quote.homeId !== home.id) {
+          return reply.status(422).send({
+            error: 'QuoteHomeMismatch',
+            message: `Quote ${quote.id} does not belong to ${home.homeCode}.`,
+          });
+        }
+        if (quote.subCompanyId !== sub.id) {
+          return reply.status(422).send({
+            error: 'QuoteVendorMismatch',
+            message: `Quote ${quote.id} does not belong to ${sub.legalName}.`,
+          });
+        }
+        const matchesSplit = (quote.costCodeSplitsJson ?? []).some((s) => s.costCode === d.costCode);
+        if (quote.costCode !== d.costCode && !matchesSplit) {
+          return reply.status(422).send({
+            error: 'QuoteCostCodeMismatch',
+            message: `Quote ${quote.id} is for cost code ${quote.costCode}, not ${d.costCode}.`,
+          });
+        }
+      }
+
+      if (d.parentPoId) {
+        const parentPo = parentPoRows[0];
+        if (!parentPo) {
+          return reply.status(404).send({ error: 'ParentPoNotFound' });
+        }
+        if (parentPo.homeId !== home.id) {
+          return reply.status(422).send({
+            error: 'ParentPoHomeMismatch',
+            message: `Parent PO ${parentPo.poNumber} does not belong to ${home.homeCode}.`,
+          });
+        }
       }
 
       // Prevent compliance gate bypass via client-controlled poType
@@ -334,7 +791,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         agreementVersion: doc.agreementVersion ?? null,
       }));
 
-      // Section 8.2 & Rule 4: Block PO if any required compliance document is missing/expired
+      // Section 8.2 & Rule 4: Block PO if any required compliance document is missing/expired (applies to ALL PO kinds)
       const compliance = checkSubComplianceForPO(
         {
           status: sub.status as 'active' | 'on_hold' | 'inactive',
@@ -360,7 +817,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           entityId: sub.id,
           homeId: home.id,
           ipAddress: request.ip,
-          afterValues: { costCode: d.costCode, blockingReasons: compliance.blockingReasons },
+          afterValues: { costCode: d.costCode, poKind: d.poKind, blockingReasons: compliance.blockingReasons },
         });
         return reply.status(422).send({
           error: 'ComplianceBlocked',
@@ -370,9 +827,18 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         });
       }
 
-      const existingSameType = existingPos.filter(
-        (p) => p.poType === d.poType && p.status !== 'voided'
-      );
+      const existingSameType =
+        d.poKind === 'selection_release'
+          ? []
+          : existingPos.filter((p) => {
+              if ((p.poKind ?? 'contract') === 'selection_release') return false;
+              if (p.poType !== d.poType || p.status === 'voided') return false;
+              if (d.poKind === 'change_order') {
+                if (d.parentPoId && p.id === d.parentPoId) return false;
+                if (p.subCompanyId === sub.id) return false;
+              }
+              return true;
+            });
       if (existingSameType.length > 0 && !d.splitScopeOverrideReason?.trim()) {
         return reply.status(422).send({
           error: 'SplitScopeOverrideRequired',
@@ -404,13 +870,14 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
 
         docuseal = await createPoDocuSealSubmission({
           poNumber,
-          documentTitle: `${poNumber} — ${cc.name}`,
+          documentTitle: `${poNumber} - ${cc.name}`,
           subSignerName: primaryContact?.fullName ?? sub.legalName,
           subSignerEmail: primaryContact?.email ?? 'office@interstatehomes.com',
           approverName: request.actor.fullName,
           approverEmail: request.actor.email,
           masterAgreementRef: masterAgreementRef ?? 'Supplier Terms',
-          totalCents: d.totalCents,
+          totalCents: effectiveTotalCents,
+          poKind: d.poKind,
         });
 
         try {
@@ -421,10 +888,17 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
               homeId: home.id,
               costCode: cc.code,
               subCompanyId: sub.id,
+              quoteId: d.quoteId ?? null,
+              parentPoId: d.parentPoId ?? null,
+              poKind: d.poKind,
+              poTitle: d.poTitle?.trim() || null,
+              scheduledCompletion: d.scheduledCompletion ?? null,
+              selectionsJson: d.selections,
+              lineItemsJson: normalizedLineItems,
               poType: d.poType,
               scopeSummary: d.scopeSummary,
               planRevision: d.planRevision,
-              totalCents: d.totalCents,
+              totalCents: effectiveTotalCents,
               masterAgreementRef,
               splitScopeOverrideBy:
                 d.splitScopeOverrideReason && isValidUuid(request.actor.userId)
@@ -458,32 +932,17 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
         ipAddress: request.ip,
         afterValues: {
           poNumber,
+          poKind: d.poKind,
           poType: d.poType,
-          totalCents: d.totalCents,
+          totalCents: effectiveTotalCents,
+          quoteId: d.quoteId ?? null,
+          parentPoId: d.parentPoId ?? null,
           splitScopeOverrideReason: d.splitScopeOverrideReason ?? null,
         },
       });
 
       return reply.status(201).send({
-        purchaseOrder: {
-          id: inserted.id,
-          poNumber: inserted.poNumber,
-          homeId: inserted.homeId,
-          homeCode: home.homeCode,
-          costCode: inserted.costCode,
-          costCodeName: cc.name,
-          subCompanyId: inserted.subCompanyId,
-          subName: sub.legalName,
-          poType: inserted.poType,
-          scopeSummary: inserted.scopeSummary,
-          planRevision: inserted.planRevision,
-          totalCents: inserted.totalCents,
-          masterAgreementRef: inserted.masterAgreementRef,
-          status: inserted.status,
-          docusealSubmissionId: inserted.docusealSubmissionId ?? '',
-          subSignedAt: null,
-          approverSignedAt: null,
-        },
+        purchaseOrder: serializePgPo(inserted, home.homeCode, cc.name, sub.legalName),
         docuseal,
       });
     }
@@ -554,7 +1013,7 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
           afterValues: { status: po.status },
         });
 
-        return { purchaseOrder: po };
+        return { purchaseOrder: serializeDemoPo(po) };
       }
 
       if (!isValidUuid(id)) {
@@ -650,27 +1109,12 @@ export async function registerPurchaseOrderRoutes(app: FastifyInstance) {
       });
 
       return {
-        purchaseOrder: {
-          id: updated!.id,
-          poNumber: updated!.poNumber,
-          homeId: updated!.homeId,
-          homeCode: home?.homeCode ?? updated!.homeId,
-          costCode: updated!.costCode,
-          costCodeName: cc?.name ?? updated!.costCode,
-          subCompanyId: updated!.subCompanyId,
-          subName: sub?.legalName ?? updated!.subCompanyId,
-          poType: updated!.poType,
-          scopeSummary: updated!.scopeSummary,
-          planRevision: updated!.planRevision,
-          totalCents: updated!.totalCents,
-          masterAgreementRef: updated!.masterAgreementRef,
-          status: updated!.status,
-          docusealSubmissionId: updated!.docusealSubmissionId ?? '',
-          subSignedAt: updated!.subSignedAt ? updated!.subSignedAt.toISOString() : null,
-          approverSignedAt: updated!.approverSignedAt
-            ? updated!.approverSignedAt.toISOString()
-            : null,
-        },
+        purchaseOrder: serializePgPo(
+          updated!,
+          home?.homeCode ?? updated!.homeId,
+          cc?.name ?? updated!.costCode,
+          sub?.legalName ?? updated!.subCompanyId
+        ),
       };
     }
   );

@@ -129,19 +129,57 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
             }
           : null;
 
+      const isValidCookieActor =
+        Boolean(validUser) && data.authenticated !== false && data.mfaPending !== true;
+
       if (detectedMode === 'postgres') {
-        const isAuthed = Boolean(validUser) && data.authenticated !== false && data.mfaPending !== true;
-        setUser(isAuthed ? validUser : null);
-        setAuthenticated(isAuthed);
-        if (isAuthed && validUser) {
+        setUser(isValidCookieActor ? validUser : null);
+        setAuthenticated(isValidCookieActor);
+        if (isValidCookieActor && validUser) {
           setRoleState(validUser.role);
           setSubCompanyId(validUser.subCompanyId ?? DEFAULT_SUB_ID);
         }
-        return isAuthed ? validUser : null;
+        return isValidCookieActor ? validUser : null;
+      }
+
+      // Demo mode: distinguish an active ih_session cookie from header-only x-demo-role preview.
+      // When ih_session is present, the server ignores x-demo-role and returns the cookie user.
+      let hasCookieSession = false;
+      if (isValidCookieActor && validUser) {
+        if (validUser.role !== role) {
+          hasCookieSession = true;
+        } else {
+          const probeRole: UserRole = role === 'admin' ? 'estimator_approver' : 'admin';
+          const probeRes = await fetch('/api/auth/me', {
+            method: 'GET',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: {
+              'x-demo-role': probeRole,
+              'x-demo-sub-id': subCompanyId,
+            },
+          });
+          if (probeRes.ok) {
+            const probeData = (await probeRes.json()) as AuthMeResponse;
+            hasCookieSession =
+              Boolean(probeData.user?.role) &&
+              probeData.user?.role === validUser.role &&
+              probeData.authenticated !== false &&
+              probeData.mfaPending !== true;
+          }
+        }
+      }
+
+      if (hasCookieSession && validUser) {
+        setUser(validUser);
+        setAuthenticated(true);
+        setRoleState(validUser.role);
+        setSubCompanyId(validUser.subCompanyId ?? DEFAULT_SUB_ID);
+        return validUser;
       }
 
       setUser(validUser);
-      setAuthenticated(true);
+      setAuthenticated(false);
       return validUser;
     } catch {
       setUser(null);
@@ -185,11 +223,11 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
 
   const setRole = useCallback(
     (nextRole: UserRole) => {
-      if (authMode === 'demo') {
+      if (authMode === 'demo' && !authenticated) {
         setRoleState(nextRole);
       }
     },
-    [authMode]
+    [authMode, authenticated]
   );
 
   const logout = useCallback(async () => {

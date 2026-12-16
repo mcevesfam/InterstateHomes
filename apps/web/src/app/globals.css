@@ -5,23 +5,30 @@
   --mist: #f4f4f1;
   --ink: #111111;
   --ink-2: #3b3b38;
+  --charcoal: #3b3b38;
   --muted: #5f5f5a;
+  --stone: #5f5f5a;
   --rule: #e3e3de;
   --amber: #fcae1a;
   --amber-ink: #8a5a00;
   --night: #0e1320;
   --night-2: #c9ced8;
-  --font-display: "Montserrat", "Avenir Next", "Segoe UI", sans-serif;
-  --font-body: "Nunito Sans", "Segoe UI", sans-serif;
+  --font-display: var(--font-montserrat), "Montserrat", Arial, sans-serif;
+  --font-body: var(--font-nunito-sans), "Nunito Sans", Arial, sans-serif;
 }
 
 body {
   background-color: var(--mist);
   color: var(--ink);
-  font-family: var(--font-body), "Nunito Sans", "Segoe UI", sans-serif;
+  font-family: var(--font-body);
   -webkit-font-smoothing: antialiased;
-  overflow-x: clip;
   caret-color: var(--ink);
+}
+
+@media (min-width: 768px) {
+  body {
+    overflow-x: clip;
+  }
 }
 
 ::selection {
@@ -30,7 +37,13 @@ body {
 }
 
 h1, h2, h3, h4, .font-display {
-  font-family: var(--font-display), "Montserrat", "Avenir Next", "Segoe UI", sans-serif;
+  font-family: var(--font-display);
+}
+
+.brand-bar {
+  width: 46px;
+  height: 4px;
+  background-color: var(--amber);
 }
 
 button, a {
@@ -46,11 +59,26 @@ button, a {
   font-variant-numeric: tabular-nums;
 }
 
+.safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+
+.safe-top-cap {
+  height: env(safe-area-inset-top);
+}
+
 .safe-bottom {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
 @media (max-width: 767px) {
+  html,
+  body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   input,
   select,
   textarea {
@@ -61,6 +89,12 @@ button, a {
 @media print {
   [data-print-hide="true"] {
     display: none !important;
+  }
+
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
   }
 
   body {

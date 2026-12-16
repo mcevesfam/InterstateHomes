@@ -54,6 +54,7 @@ export default function PriceSheetsPage() {
   const [draftItems, setDraftItems] = useState<DraftLineItem[]>([
     { subLineName: '', unit: 'SF', unitPriceDollars: '' },
   ]);
+  const [lineError, setLineError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   usePageContext({
@@ -94,27 +95,69 @@ export default function PriceSheetsPage() {
   }, [load]);
 
   const updateDraftItem = (idx: number, field: keyof DraftLineItem, value: string) => {
+    setLineError(null);
     setDraftItems((prev) => prev.map((row, i) => (i === idx ? { ...row, [field]: value } : row)));
   };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    setLineError(null);
     const targetSubId = canEditAny ? selectedSubId : (subs[0]?.id ?? subCompanyId);
     if (!targetSubId) {
       setNotice({ type: 'err', text: 'Select a subcontractor or supplier first.' });
       return;
     }
 
-    const parsedItems = draftItems
-      .map((row) => ({
-        subLineName: row.subLineName.trim(),
-        unit: row.unit.trim(),
-        unitPriceCents: Math.round(Number(row.unitPriceDollars) * 100),
-      }))
-      .filter((row) => row.subLineName.length > 0 && row.unit.length > 0 && Number.isFinite(row.unitPriceCents) && row.unitPriceCents >= 0);
+    if (!effectiveFrom) {
+      setNotice({ type: 'err', text: 'Select an Effective From date.' });
+      return;
+    }
+
+    const parsedItems: Array<{ subLineName: string; unit: string; unitPriceCents: number }> = [];
+    for (let idx = 0; idx < draftItems.length; idx++) {
+      const row = draftItems[idx]!;
+      const subLineName = row.subLineName.trim();
+      const unit = row.unit.trim();
+      const priceText = row.unitPriceDollars.trim();
+
+      // Skip completely blank untouched rows (unit defaults to 'SF')
+      if (subLineName.length === 0 && priceText.length === 0) {
+        continue;
+      }
+
+      const rowNum = idx + 1;
+      if (subLineName.length === 0) {
+        const msg = `Line ${rowNum}: enter a sub-line item name.`;
+        setLineError(msg);
+        setNotice({ type: 'err', text: msg });
+        return;
+      }
+      if (unit.length === 0) {
+        const msg = `Line ${rowNum} ("${subLineName}"): enter a unit (e.g. SF, LF, EA, LS).`;
+        setLineError(msg);
+        setNotice({ type: 'err', text: msg });
+        return;
+      }
+
+      const priceNum = Number(priceText);
+      if (priceText.length === 0 || !Number.isFinite(priceNum) || priceNum < 0) {
+        const msg = `Line ${rowNum} ("${subLineName}"): enter a valid non-negative unit price.`;
+        setLineError(msg);
+        setNotice({ type: 'err', text: msg });
+        return;
+      }
+
+      parsedItems.push({
+        subLineName,
+        unit,
+        unitPriceCents: Math.round(priceNum * 100),
+      });
+    }
 
     if (parsedItems.length === 0) {
-      setNotice({ type: 'err', text: 'Add at least one valid sub-line item with name, unit, and price.' });
+      const msg = 'Add at least one valid sub-line item with name, unit, and unit price.';
+      setLineError(msg);
+      setNotice({ type: 'err', text: msg });
       return;
     }
 
@@ -210,6 +253,7 @@ export default function PriceSheetsPage() {
       {canCreate && showForm ? (
         <form
           onSubmit={handleCreate}
+          noValidate
           className="bg-white border border-[#E3E3DE] rounded-lg p-4 space-y-4 text-xs"
         >
           <div className="font-display font-bold text-sm text-[#111111]">
@@ -305,17 +349,23 @@ export default function PriceSheetsPage() {
               <span className="font-display font-bold text-[#111111]">Sub-Line Items</span>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setLineError(null);
                   setDraftItems((prev) => [
                     ...prev,
                     { subLineName: '', unit: 'SF', unitPriceDollars: '' },
-                  ])
-                }
+                  ]);
+                }}
                 className="min-h-[44px] sm:min-h-[32px] px-3 py-1 rounded border border-[#E3E3DE] bg-[#F4F4F1] text-xs font-semibold text-[#111111] cursor-pointer"
               >
                 + Add Line
               </button>
             </div>
+            {lineError ? (
+              <div className="px-3 py-2 rounded border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B] font-semibold">
+                {lineError}
+              </div>
+            ) : null}
             {draftItems.map((row, idx) => (
               <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                 <input
@@ -347,7 +397,10 @@ export default function PriceSheetsPage() {
                 {draftItems.length > 1 ? (
                   <button
                     type="button"
-                    onClick={() => setDraftItems((prev) => prev.filter((_, i) => i !== idx))}
+                    onClick={() => {
+                      setLineError(null);
+                      setDraftItems((prev) => prev.filter((_, i) => i !== idx));
+                    }}
                     className="sm:col-span-1 min-h-[44px] sm:min-h-[38px] px-2 rounded border border-[#FECACA] bg-[#FEF2F2] text-[#991B1B] font-semibold cursor-pointer"
                   >
                     Remove

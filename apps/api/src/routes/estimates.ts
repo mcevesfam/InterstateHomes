@@ -1,12 +1,14 @@
 import type { FastifyInstance } from 'fastify';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import {
   INTERNAL_ONLY_COST_CODES,
+  type QuoteKind,
+  calculateNormalizedQuoteTotalCents,
   canAccess,
   projectHomeownerEstimate,
   updateEstimateLineSchema,
 } from '@interstate/shared';
-import { demoStore } from '../data/demo-store.js';
+import { type DemoEstimateLine, demoStore } from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
 import {
   costClassifications,
@@ -15,6 +17,7 @@ import {
   estimates,
   homePlanRevisions,
   homes,
+  quoteAttachments,
   quotes,
   subCompanies,
   subCostCodes,
@@ -22,6 +25,132 @@ import {
 } from '../db/schema/index.js';
 import { isUsingDemoStore, requirePermission } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
+
+interface EnrichedCompetingSubQuote {
+  quoteId: string | null;
+  subId: string;
+  subName: string;
+  totalCents: number;
+  baseAmountCents: number;
+  normalizedTotalCents: number;
+  optionsCount: number;
+  revisionNumber: number;
+  quoteKind: QuoteKind;
+  attachmentCount: number;
+  isPreferred: boolean;
+}
+
+function buildEnrichedQuoteItem(params: {
+  quoteId: string | null;
+  subId: string;
+  subName: string;
+  quotedTotalCents: number;
+  baseAmountCents?: number | null;
+  taxCents?: number | null;
+  deliveryCents?: number | null;
+  allowanceCents?: number | null;
+  options?: Array<{ amountCents: number; selected: boolean }> | null;
+  revisionNumber?: number | null;
+  quoteKind?: string | null;
+  attachmentCount: number;
+  isPreferred: boolean;
+}): EnrichedCompetingSubQuote {
+  const base = params.baseAmountCents;
+  const tax = params.taxCents ?? 0;
+  const delivery = params.deliveryCents ?? 0;
+  const options = params.options ?? [];
+
+  let baseAmountCents: number;
+  if (base === undefined || base === null) {
+    baseAmountCents = params.quotedTotalCents;
+  } else if (
+    base === 0 &&
+    tax === 0 &&
+    delivery === 0 &&
+    options.length === 0 &&
+    params.quotedTotalCents > 0
+  ) {
+    // Fallback for pre-migration Postgres rows whose base_amount_cents defaulted to 0
+    baseAmountCents = params.quotedTotalCents;
+  } else {
+    baseAmountCents = base;
+  }
+
+  const normalizedTotalCents = calculateNormalizedQuoteTotalCents({
+    baseAmountCents,
+    taxCents: tax,
+    deliveryCents: delivery,
+    allowanceCents: params.allowanceCents ?? 0,
+    options,
+  });
+  return {
+    quoteId: params.quoteId,
+    subId: params.subId,
+    subName: params.subName,
+    totalCents: normalizedTotalCents,
+    baseAmountCents,
+    normalizedTotalCents,
+    optionsCount: (params.options ?? []).length,
+    revisionNumber: params.revisionNumber ?? 1,
+    quoteKind: (params.quoteKind as QuoteKind | undefined) ?? 'base_bid',
+    attachmentCount: params.attachmentCount,
+    isPreferred: params.isPreferred,
+  };
+}
+
+function enrichDemoCompetingSubQuotes(
+  homeId: string,
+  line: DemoEstimateLine
+): EnrichedCompetingSubQuote[] {
+  const attachmentCounts = new Map<string, number>();
+  for (const att of demoStore.quoteAttachments) {
+    attachmentCounts.set(att.quoteId, (attachmentCounts.get(att.quoteId) ?? 0) + 1);
+  }
+
+  const matchingQuotes = demoStore.quotes.filter(
+    (q) => q.homeId === homeId && q.costCode === line.costCode
+  );
+  const enriched: EnrichedCompetingSubQuote[] = [];
+  const seenSubIds = new Set<string>();
+
+  for (const q of matchingQuotes) {
+    const sub = demoStore.subcontractors.find((s) => s.id === q.subCompanyId);
+    seenSubIds.add(q.subCompanyId);
+    enriched.push(
+      buildEnrichedQuoteItem({
+        quoteId: q.id,
+        subId: q.subCompanyId,
+        subName: q.subName,
+        quotedTotalCents: q.quotedTotalCents,
+        baseAmountCents: q.baseAmountCents,
+        taxCents: q.taxCents,
+        deliveryCents: q.deliveryCents,
+        allowanceCents: q.allowanceCents,
+        options: q.options,
+        revisionNumber: q.revisionNumber,
+        quoteKind: q.quoteKind,
+        attachmentCount: attachmentCounts.get(q.id) ?? 0,
+        isPreferred: sub?.preferredForCodes.includes(q.costCode) ?? false,
+      })
+    );
+  }
+
+  for (const c of line.competingSubQuotes) {
+    if (seenSubIds.has(c.subId)) continue;
+    enriched.push(
+      buildEnrichedQuoteItem({
+        quoteId: null,
+        subId: c.subId,
+        subName: c.subName,
+        quotedTotalCents: c.totalCents,
+        attachmentCount: 0,
+        isPreferred: c.isPreferred,
+      })
+    );
+  }
+
+  return enriched;
+}
 
 async function loadPostgresHomeEstimate(homeId: string) {
   if (!isValidUuid(homeId)) return null;
@@ -68,6 +197,20 @@ async function loadPostgresHomeEstimate(homeId: string) {
     db.select().from(subCostCodes),
   ]);
 
+  const quoteIds = quoteRows.map((q) => q.id);
+  const attachmentRows =
+    quoteIds.length > 0
+      ? await db
+          .select({ quoteId: quoteAttachments.quoteId })
+          .from(quoteAttachments)
+          .where(inArray(quoteAttachments.quoteId, quoteIds))
+      : [];
+
+  const attachmentCountByQuote = new Map<string, number>();
+  for (const att of attachmentRows) {
+    attachmentCountByQuote.set(att.quoteId, (attachmentCountByQuote.get(att.quoteId) ?? 0) + 1);
+  }
+
   const codeMap = new Map(codeRows.map((c) => [c.code, c]));
   const clsMap = new Map(clsRows.map((c) => [c.code, c.name]));
   const subNameMap = new Map(subRows.map((s) => [s.id, s.legalName]));
@@ -75,18 +218,26 @@ async function loadPostgresHomeEstimate(homeId: string) {
     subCodeRows.filter((sc) => sc.isPreferred).map((sc) => `${sc.subCompanyId}:${sc.costCode}`)
   );
 
-  const quotesByCode = new Map<
-    string,
-    Array<{ subId: string; subName: string; totalCents: number; isPreferred: boolean }>
-  >();
+  const quotesByCode = new Map<string, EnrichedCompetingSubQuote[]>();
   for (const q of quoteRows) {
     const arr = quotesByCode.get(q.costCode) ?? [];
-    arr.push({
-      subId: q.subCompanyId,
-      subName: subNameMap.get(q.subCompanyId) ?? q.subCompanyId,
-      totalCents: q.quotedTotalCents,
-      isPreferred: preferredSet.has(`${q.subCompanyId}:${q.costCode}`),
-    });
+    arr.push(
+      buildEnrichedQuoteItem({
+        quoteId: q.id,
+        subId: q.subCompanyId,
+        subName: subNameMap.get(q.subCompanyId) ?? q.subCompanyId,
+        quotedTotalCents: q.quotedTotalCents,
+        baseAmountCents: q.baseAmountCents,
+        taxCents: q.taxCents,
+        deliveryCents: q.deliveryCents,
+        allowanceCents: q.allowanceCents,
+        options: q.optionsJson,
+        revisionNumber: q.revisionNumber,
+        quoteKind: q.quoteKind,
+        attachmentCount: attachmentCountByQuote.get(q.id) ?? 0,
+        isPreferred: preferredSet.has(`${q.subCompanyId}:${q.costCode}`),
+      })
+    );
     quotesByCode.set(q.costCode, arr);
   }
 
@@ -106,6 +257,7 @@ async function loadPostgresHomeEstimate(homeId: string) {
         pricingSource: l.pricingSource as 'sub' | 'supplier' | 'fixed' | 'allowance' | 'none',
         selectedSubId: l.selectedSubId ?? null,
         selectedSubName: l.selectedSubId ? (subNameMap.get(l.selectedSubId) ?? null) : null,
+        baseBudgetCents: l.baseBudgetCents ?? l.extendedCents,
         unitPriceCents: l.unitPriceCents,
         extendedCents: l.extendedCents,
         isAllowanceOrFixed: l.isAllowanceOrFixed,
@@ -135,6 +287,14 @@ async function loadPostgresHomeEstimate(homeId: string) {
       stories: home.stories,
       roofPitch: home.roofPitch,
       exteriorFinishMix: home.exteriorFinishMix,
+      modelName: home.modelName ?? null,
+      parcelNumber: home.parcelNumber ?? null,
+      zoning: home.zoning ?? null,
+      lotAreaSqFt: home.lotAreaSqFt ?? null,
+      lotPriceCents: home.lotPriceCents ?? null,
+      porchSqFt: home.porchSqFt ?? null,
+      rearPorchSqFt: home.rearPorchSqFt ?? null,
+      takeoffMetrics: home.takeoffMetricsJson ?? null,
       stage: home.stage,
       soldAmountCents: home.soldAmountCents,
       planRevision: latestRev?.revisionLabel ?? 'Rev 1',
@@ -166,14 +326,27 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
         const est = demoStore.estimates.get(homeId);
         if (!home || !est) return reply.status(404).send({ error: 'EstimateNotFound' });
 
-        const lines = est.lines.filter(
-          (l) => canSeeInternal || !INTERNAL_ONLY_COST_CODES.has(l.costCode)
-        );
+        const lines = est.lines
+          .filter((l) => canSeeInternal || !INTERNAL_ONLY_COST_CODES.has(l.costCode))
+          .map((l) => ({
+            ...l,
+            baseBudgetCents: l.baseBudgetCents ?? l.extendedCents,
+            competingSubQuotes: enrichDemoCompetingSubQuotes(homeId, l),
+          }));
         const totalEstimatedCents = lines.reduce((sum, l) => sum + l.extendedCents, 0);
+        const totalBaseBudgetCents = lines.reduce((sum, l) => sum + l.baseBudgetCents, 0);
 
         return {
           home: {
             ...home,
+            modelName: home.modelName ?? null,
+            parcelNumber: home.parcelNumber ?? null,
+            zoning: home.zoning ?? null,
+            lotAreaSqFt: home.lotAreaSqFt ?? null,
+            porchSqFt: home.porchSqFt ?? null,
+            rearPorchSqFt: home.rearPorchSqFt ?? null,
+            takeoffMetrics: home.takeoffMetrics ?? null,
+            lotPriceCents: canSeeInternal ? (home.lotPriceCents ?? null) : null,
             soldAmountCents: canSeeInternal ? home.soldAmountCents : null,
           },
           estimate: {
@@ -182,6 +355,7 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
             versionNumber: est.versionNumber,
             status: est.status,
             totalEstimatedCents,
+            totalBaseBudgetCents,
             lines,
           },
         };
@@ -194,10 +368,12 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
         (l) => canSeeInternal || !INTERNAL_ONLY_COST_CODES.has(l.costCode)
       );
       const totalEstimatedCents = lines.reduce((sum, l) => sum + l.extendedCents, 0);
+      const totalBaseBudgetCents = lines.reduce((sum, l) => sum + l.baseBudgetCents, 0);
 
       return {
         home: {
           ...loaded.home,
+          lotPriceCents: canSeeInternal ? loaded.home.lotPriceCents : null,
           soldAmountCents: canSeeInternal ? loaded.home.soldAmountCents : null,
         },
         estimate: {
@@ -206,6 +382,7 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           versionNumber: loaded.estimate.versionNumber,
           status: loaded.estimate.status,
           totalEstimatedCents,
+          totalBaseBudgetCents,
           lines,
         },
       };
@@ -318,6 +495,7 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           const sub = demoStore.subcontractors.find((s) => s.id === d.selectedSubId);
           line.selectedSubName = sub?.legalName ?? null;
         }
+        if (d.baseBudgetCents !== undefined) line.baseBudgetCents = d.baseBudgetCents;
         if (d.unitPriceCents !== undefined) line.unitPriceCents = d.unitPriceCents;
         if (d.fixedAmountCents !== undefined) {
           line.quantity = 1;
@@ -337,11 +515,25 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           entityId: `${homeId}:${costCode}`,
           homeId,
           ipAddress: request.ip,
-          beforeValues: { extendedCents: before.extendedCents, selectedSubId: before.selectedSubId },
-          afterValues: { extendedCents: line.extendedCents, selectedSubId: line.selectedSubId },
+          beforeValues: {
+            extendedCents: before.extendedCents,
+            baseBudgetCents: before.baseBudgetCents ?? before.extendedCents,
+            selectedSubId: before.selectedSubId,
+          },
+          afterValues: {
+            extendedCents: line.extendedCents,
+            baseBudgetCents: line.baseBudgetCents ?? line.extendedCents,
+            selectedSubId: line.selectedSubId,
+          },
         });
 
-        return { line };
+        return {
+          line: {
+            ...line,
+            baseBudgetCents: line.baseBudgetCents ?? line.extendedCents,
+            competingSubQuotes: enrichDemoCompetingSubQuotes(homeId, line),
+          },
+        };
       }
 
       // Postgres mode
@@ -422,6 +614,9 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           ? d.showOnHomeownerPdf
           : existingLine.showOnHomeownerPdf;
 
+      const nextBaseBudgetCents =
+        d.baseBudgetCents !== undefined ? d.baseBudgetCents : existingLine.baseBudgetCents;
+
       const [updated] = await db
         .update(estimateLines)
         .set({
@@ -429,6 +624,7 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           unit: d.unit ?? existingLine.unit,
           pricingSource: nextPricingSource,
           selectedSubId: nextSubId,
+          baseBudgetCents: nextBaseBudgetCents,
           unitPriceCents: nextUnitPrice,
           extendedCents: nextExtended,
           isAllowanceOrFixed: nextIsAllowanceOrFixed,
@@ -448,13 +644,28 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
         db.select().from(subCostCodes).where(eq(subCostCodes.costCode, costCode)),
       ]);
 
-      const [cls] = cc
-        ? await db
-            .select()
-            .from(costClassifications)
-            .where(eq(costClassifications.code, cc.classificationCode))
-            .limit(1)
-        : [undefined];
+      const lineQuoteIds = lineQuotes.map((q) => q.id);
+      const [cls, lineAttachmentRows] = await Promise.all([
+        cc
+          ? db
+              .select()
+              .from(costClassifications)
+              .where(eq(costClassifications.code, cc.classificationCode))
+              .limit(1)
+              .then((rows) => rows[0])
+          : Promise.resolve(undefined),
+        lineQuoteIds.length > 0
+          ? db
+              .select({ quoteId: quoteAttachments.quoteId })
+              .from(quoteAttachments)
+              .where(inArray(quoteAttachments.quoteId, lineQuoteIds))
+          : Promise.resolve([]),
+      ]);
+
+      const lineAttachmentCounts = new Map<string, number>();
+      for (const att of lineAttachmentRows) {
+        lineAttachmentCounts.set(att.quoteId, (lineAttachmentCounts.get(att.quoteId) ?? 0) + 1);
+      }
 
       const subMap = new Map(allSubs.map((s) => [s.id, s.legalName]));
       const preferredSubs = new Set(
@@ -471,10 +682,12 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
         ipAddress: request.ip,
         beforeValues: {
           extendedCents: existingLine.extendedCents,
+          baseBudgetCents: existingLine.baseBudgetCents ?? existingLine.extendedCents,
           selectedSubId: existingLine.selectedSubId,
         },
         afterValues: {
           extendedCents: updated!.extendedCents,
+          baseBudgetCents: updated!.baseBudgetCents ?? updated!.extendedCents,
           selectedSubId: updated!.selectedSubId,
         },
       });
@@ -491,17 +704,29 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
           pricingSource: updated!.pricingSource,
           selectedSubId: updated!.selectedSubId ?? null,
           selectedSubName,
+          baseBudgetCents: updated!.baseBudgetCents ?? updated!.extendedCents,
           unitPriceCents: updated!.unitPriceCents,
           extendedCents: updated!.extendedCents,
           isAllowanceOrFixed: updated!.isAllowanceOrFixed,
           showOnHomeownerPdf: updated!.showOnHomeownerPdf,
           notes: updated!.notes ?? '',
-          competingSubQuotes: lineQuotes.map((q) => ({
-            subId: q.subCompanyId,
-            subName: subMap.get(q.subCompanyId) ?? q.subCompanyId,
-            totalCents: q.quotedTotalCents,
-            isPreferred: preferredSubs.has(q.subCompanyId),
-          })),
+          competingSubQuotes: lineQuotes.map((q) =>
+            buildEnrichedQuoteItem({
+              quoteId: q.id,
+              subId: q.subCompanyId,
+              subName: subMap.get(q.subCompanyId) ?? q.subCompanyId,
+              quotedTotalCents: q.quotedTotalCents,
+              baseAmountCents: q.baseAmountCents,
+              taxCents: q.taxCents,
+              deliveryCents: q.deliveryCents,
+              allowanceCents: q.allowanceCents,
+              options: q.optionsJson,
+              revisionNumber: q.revisionNumber,
+              quoteKind: q.quoteKind,
+              attachmentCount: lineAttachmentCounts.get(q.id) ?? 0,
+              isPreferred: preferredSubs.has(q.subCompanyId),
+            })
+          ),
         },
       };
     }

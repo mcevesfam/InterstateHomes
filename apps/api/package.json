@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs');if(fs.existsSync('src/assets'))fs.cpSync('src/assets','dist/assets',{recursive:true});\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
     "test": "vitest run",
@@ -27,6 +27,7 @@
     "dotenv": "^16.4.7",
     "drizzle-orm": "^0.40.0",
     "fastify": "^5.2.1",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.13.3",
     "zod": "^3.24.2"
   },

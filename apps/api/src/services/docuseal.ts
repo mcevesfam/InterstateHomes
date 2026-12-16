@@ -7,6 +7,8 @@ export interface DocuSealSubmissionRequest {
   approverEmail: string;
   masterAgreementRef: string;
   totalCents: number;
+  poKind?: string;
+  pdfBase64?: string;
 }
 
 export interface DocuSealSubmissionResponse {
@@ -43,8 +45,19 @@ export async function createPoDocuSealSubmission(
             email: req.approverEmail,
           },
         ],
+        ...(req.pdfBase64
+          ? {
+              documents: [
+                {
+                  name: `${req.poNumber}.pdf`,
+                  file: req.pdfBase64,
+                },
+              ],
+            }
+          : {}),
         metadata: {
           po_number: req.poNumber,
+          po_kind: req.poKind ?? 'contract',
           master_agreement_ref: req.masterAgreementRef,
           total_cents: req.totalCents,
         },

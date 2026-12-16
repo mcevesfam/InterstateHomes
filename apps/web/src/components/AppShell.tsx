@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -28,15 +28,17 @@ import {
   Copy,
   Check,
   CheckCircle2,
+  Bell,
   Eye,
   EyeOff,
 } from 'lucide-react';
 import { ROLE_LABELS, canAccess, type UserRole } from '@interstate/shared';
 import { apiFetch } from '@/lib/api';
-import { InterstateLogo } from './InterstateLogo';
+import { InterstateLogo, InterstateMark } from './InterstateLogo';
 import { AppErrorBoundary } from './AppErrorBoundary';
 import { FeedbackWidget } from './FeedbackWidget';
 import { useRole } from '@/lib/role-context';
+import { getTelemetryCounts, subscribeTelemetry } from '@/lib/telemetry';
 
 interface NavItem {
   label: string;
@@ -73,6 +75,33 @@ const EMPTY_BADGES: DashboardBadges = {
   complianceAlerts: 0,
   openClarifications: 0,
 };
+
+const MOBILE_ROUTE_TITLES: Record<string, string> = {
+  '/': 'Dashboard',
+  '/portal': 'Portal',
+  '/homes': 'Homes',
+  '/estimates': 'Estimates',
+  '/quotes': 'Quotes',
+  '/purchase-orders': 'Purchase Orders',
+  '/budgets': 'Budgets',
+  '/clarifications': 'Clarifications',
+  '/subcontractors': 'Subcontractors',
+  '/compliance': 'Compliance',
+  '/price-sheets': 'Price Sheets',
+  '/cost-codes': 'Cost Codes',
+  '/admin': 'Admin',
+  '/feedback': 'Feedback',
+};
+
+function getMobileRouteTitle(pathname: string): string {
+  if (MOBILE_ROUTE_TITLES[pathname]) {
+    return MOBILE_ROUTE_TITLES[pathname];
+  }
+  const matched = Object.entries(MOBILE_ROUTE_TITLES).find(
+    ([route]) => route !== '/' && pathname.startsWith(`${route}/`)
+  );
+  return matched ? matched[1] : 'Interstate';
+}
 
 function AccountSecurityModal({
   open,
@@ -245,7 +274,7 @@ function AccountSecurityModal({
         aria-labelledby="account-security-title"
         className="w-full max-w-lg max-h-[90dvh] bg-white border border-[#E3E3DE] rounded-xl shadow-2xl flex flex-col overflow-hidden"
       >
-        <div className="bg-[#111111] text-white px-5 py-4 flex items-center justify-between gap-3 shrink-0">
+        <div className="bg-[#0E1320] text-white px-5 py-4 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="w-8 h-8 rounded-md bg-[#FCAE1A] text-[#111111] flex items-center justify-center shrink-0">
               <ShieldCheck className="w-4 h-4" />
@@ -553,12 +582,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [pendingFeedbackCount, setPendingFeedbackCount] = useState(0);
   const [badges, setBadges] = useState<DashboardBadges>(EMPTY_BADGES);
+  const [telemetryErrors, setTelemetryErrors] = useState(0);
+  const mainScrollRef = useRef<HTMLDivElement>(null);
 
   const isAuthRoute = pathname === '/login' || pathname.startsWith('/login/');
 
   useEffect(() => {
     setMobileNavOpen(false);
+    mainScrollRef.current?.scrollTo({ top: 0 });
   }, [pathname]);
+
+  useEffect(() => {
+    const syncTelemetry = () => {
+      const counts = getTelemetryCounts();
+      setTelemetryErrors(counts.errorCount + counts.failedRequestCount);
+    };
+    syncTelemetry();
+    return subscribeTelemetry(syncTelemetry);
+  }, []);
 
   // Close mobile drawer on Escape and lock body scroll while open
   useEffect(() => {
@@ -665,7 +706,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Prevent flashing protected content or firing unauthenticated API calls while checking session
   if (loading) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
+      <div className="h-[100dvh] overflow-y-auto md:h-auto md:min-h-screen safe-top safe-bottom flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
         <InterstateLogo variant="light" />
         <div className="text-xs font-display uppercase tracking-[0.14em] text-[#5F5F5A]">
           Verifying session…
@@ -677,7 +718,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // Clean auth-unavailable retry gate (never fall back silently to Demo Role Switcher)
   if (authError) {
     return (
-      <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] p-6">
+      <div className="h-[100dvh] overflow-y-auto md:h-auto md:min-h-screen safe-top safe-bottom flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] p-6">
         <div className="w-full max-w-md bg-white border border-[#E3E3DE] rounded-xl shadow-sm p-6 sm:p-8 space-y-5 text-center">
           <div className="flex justify-center">
             <InterstateLogo variant="light" />
@@ -714,7 +755,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   if (authMode === 'postgres' && !authenticated) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
+      <div className="h-[100dvh] overflow-y-auto md:h-auto md:min-h-screen safe-top safe-bottom flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
         <InterstateLogo variant="light" />
         <div className="text-xs font-display uppercase tracking-[0.14em] text-[#5F5F5A]">
           Redirecting to sign in…
@@ -725,7 +766,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   if (role === 'subcontractor' && pathname === '/') {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
+      <div className="h-[100dvh] overflow-y-auto md:h-auto md:min-h-screen safe-top safe-bottom flex flex-col items-center justify-center bg-[#F4F4F1] text-[#111111] gap-4">
         <InterstateLogo variant="light" />
         <div className="text-xs font-display uppercase tracking-[0.14em] text-[#5F5F5A]">
           Opening Subcontractor Portal…
@@ -883,6 +924,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     homeowner: 'Homeowner',
   };
   const mobileRoleLabel = MOBILE_ROLE_LABELS[role] ?? ROLE_LABELS[role] ?? role;
+  const mobileRouteTitle = getMobileRouteTitle(pathname);
+  const homeHref = role === 'subcontractor' ? '/portal' : '/';
+  const totalAlerts =
+    badges.complianceAlerts +
+    badges.countersToReview +
+    badges.posAwaitingSign +
+    badges.openClarifications +
+    (canManageFeedback ? pendingFeedbackCount : 0);
+  const alertsHref =
+    badges.complianceAlerts > 0
+      ? '/compliance'
+      : canManageFeedback && pendingFeedbackCount > 0
+        ? '/feedback'
+        : badges.posAwaitingSign > 0
+          ? '/purchase-orders'
+          : badges.countersToReview > 0
+            ? '/quotes'
+            : badges.openClarifications > 0
+              ? '/clarifications'
+              : homeHref;
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -895,29 +956,67 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="min-h-screen flex flex-col md:flex-row bg-[#F4F4F1] text-[#111111]">
-      {/* Mobile Sticky Top Header (< md) */}
-      <header
-        data-print-hide="true"
-        className="md:hidden sticky top-0 z-40 h-14 bg-[#111111] text-white px-3.5 flex items-center justify-between gap-2 border-b border-[#2C2C2A]"
-      >
-        <Link href={role === 'subcontractor' ? '/portal' : '/'} className="shrink-0">
-          <InterstateLogo variant="dark" />
-        </Link>
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="shrink-0 whitespace-nowrap text-[10px] font-display font-semibold uppercase tracking-[0.04em] px-2 py-1 rounded bg-[#1C1C1A] border border-[#2C2C2A] text-[#FCAE1A]">
-            {mobileRoleLabel}
-          </span>
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen((v) => !v)}
-            aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            aria-expanded={mobileNavOpen}
-            aria-controls="primary-navigation-drawer"
-            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-md bg-[#1C1C1A] border border-[#2C2C2A] text-white hover:bg-[#262624] transition-colors cursor-pointer shrink-0"
-          >
-            {mobileNavOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-          </button>
+    <div className="h-[100dvh] overflow-hidden md:h-auto md:min-h-screen md:overflow-visible flex flex-col md:flex-row bg-[#F4F4F1] text-[#111111]">
+      {/* Mobile Two-Zone Top Header (< md) */}
+      <header data-print-hide="true" className="md:hidden shrink-0 z-40">
+        {/* Zone 1: iPhone Notch Shield */}
+        <div className="bg-[#0E1320] safe-top-cap" aria-hidden="true" />
+        <div className="h-[2px] bg-[#FCAE1A]" aria-hidden="true" />
+
+        {/* Zone 2: Slim Utility Bar */}
+        <div className="min-h-14 bg-white border-b border-[#E3E3DE] px-4 py-1.5 flex items-center justify-between gap-2">
+          <Link href={homeHref} className="flex items-center gap-2.5 min-w-0">
+            <InterstateMark size={28} />
+            <span className="font-display text-sm font-bold text-[#111111] truncate">
+              {mobileRouteTitle}
+            </span>
+            <span className="text-[10px] font-display font-semibold uppercase px-1.5 py-0.5 rounded bg-[#F4F4F1] border border-[#E3E3DE] text-[#5F5F5A] shrink-0">
+              {mobileRoleLabel}
+            </span>
+          </Link>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {totalAlerts > 0 ? (
+              <Link
+                href={alertsHref}
+                aria-label={`${totalAlerts} active alerts`}
+                className={`min-h-[36px] px-2.5 rounded-full text-[11px] font-display font-semibold inline-flex items-center gap-1.5 shrink-0 border transition-colors tabular-nums ${
+                  badges.complianceAlerts > 0
+                    ? 'bg-[#FEF2F2] text-[#991B1B] border-[#FECACA]'
+                    : 'bg-[#FEF3C7] text-[#8A5A00] border-[#FDE68A]'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5 shrink-0" />
+                <span>{totalAlerts}</span>
+              </Link>
+            ) : (
+              <Link
+                href={alertsHref}
+                aria-label="All clear, no active alerts"
+                className="min-h-[36px] px-2.5 rounded-full text-[11px] font-display font-semibold inline-flex items-center gap-1.5 shrink-0 bg-[#DCFCE7] text-[#166534] border border-[#BBF7D0] transition-colors"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>All clear</span>
+              </Link>
+            )}
+
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('interstate:open-feedback'))}
+              aria-label="Open Feedback & Bug Assistant"
+              className="relative min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg bg-[#111111] text-[#FCAE1A] hover:bg-[#262624] transition-colors cursor-pointer shrink-0"
+            >
+              <MessageSquarePlus className="w-4 h-4" />
+              {telemetryErrors > 0 ? (
+                <span
+                  aria-label={`${telemetryErrors} client errors`}
+                  className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[#991B1B] text-[#FECACA] text-[10px] font-bold leading-none inline-flex items-center justify-center tabular-nums border border-white"
+                >
+                  {telemetryErrors}
+                </span>
+              ) : null}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -931,33 +1030,35 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         />
       ) : null}
 
-      {/* Dark #111111 Slide-Over Drawer (z-[60] on <md) & Persistent Desktop Sidebar (md+) */}
+      {/* Dark #0E1320 Slide-Over Drawer (z-[60] on <md) & Persistent Desktop Sidebar (md+) */}
       <aside
         id="primary-navigation-drawer"
         data-print-hide="true"
         aria-label="Primary navigation"
         className={`${
           mobileNavOpen ? 'translate-x-0 pointer-events-auto' : '-translate-x-full pointer-events-none'
-        } fixed inset-y-0 left-0 z-[60] h-[100dvh] w-72 max-w-[85vw] flex flex-col overflow-hidden bg-[#111111] text-white border-r border-[#2C2C2A] transition-transform duration-200 ease-out md:sticky md:top-0 md:h-screen md:z-auto md:w-60 md:max-w-none md:translate-x-0 md:pointer-events-auto md:flex shrink-0`}
+        } fixed inset-y-0 left-0 z-[60] h-[100dvh] w-72 max-w-[85vw] flex flex-col overflow-hidden bg-[#0E1320] text-white border-r border-[#2C2C2A] transition-transform duration-200 ease-out md:sticky md:top-0 md:h-screen md:z-auto md:w-60 md:max-w-none md:translate-x-0 md:pointer-events-auto md:flex shrink-0`}
       >
         <div className="flex-1 min-h-0 flex flex-col">
           {/* Mobile Drawer Header */}
-          <div className="md:hidden shrink-0 h-14 px-4 flex items-center justify-between border-b border-[#2C2C2A]">
-            <InterstateLogo variant="dark" />
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(false)}
-              aria-label="Close navigation menu"
-              className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-md text-[#C9CED8] hover:text-white hover:bg-[#1C1C1A] cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+          <div className="md:hidden shrink-0 safe-top bg-[#0E1320] border-b border-[#2C2C2A]">
+            <div className="py-4 px-4 flex items-center justify-between gap-3">
+              <InterstateLogo variant="dark" />
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(false)}
+                aria-label="Close navigation menu"
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-md text-[#C9CED8] hover:text-white hover:bg-[#1C1C1A] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
           {/* Desktop Sidebar Header */}
-          <div className="hidden md:block shrink-0 px-5 pt-5 pb-4 border-b border-[#2C2C2A]">
+          <div className="hidden md:block shrink-0 px-4 py-5 border-b border-[#2C2C2A]">
             <InterstateLogo variant="dark" />
-            <div className="text-[11px] text-[#9D9D97] mt-2 tracking-wide">
+            <div className="text-[11px] text-[#9D9D97] mt-2.5 tracking-wide">
               Estimating &amp; Budgets
             </div>
           </div>
@@ -1012,8 +1113,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
         </div>
 
-        {/* Footer: Authenticated Session Panel (Postgres mode) OR Role Preview Switcher (Demo mode) */}
-        {authMode === 'postgres' && user ? (
+        {/* Footer: Authenticated Session Panel (cookie session) OR Role Preview Switcher (Demo mode) */}
+        {user && authenticated ? (
           <div className="shrink-0 p-3.5 border-t border-[#2C2C2A] bg-[#0B0B0A] space-y-2.5 safe-bottom md:pb-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
@@ -1085,8 +1186,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       {/* Main Content Canvas */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <main className="flex-1 p-4 pb-24 md:p-6 md:pb-6 max-w-[1440px] w-full mx-auto">
+      <div
+        ref={mainScrollRef}
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-clip overscroll-y-contain [-webkit-overflow-scrolling:touch] md:overflow-visible flex flex-col min-w-0"
+      >
+        <main className="flex-1 p-4 pb-6 md:p-6 max-w-[1440px] w-full mx-auto">
           <AppErrorBoundary>{children}</AppErrorBoundary>
         </main>
       </div>
@@ -1095,7 +1199,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <nav
         data-print-hide="true"
         aria-label="Mobile quick navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#111111] text-white border-t border-[#2C2C2A] safe-bottom"
+        className="md:hidden shrink-0 z-40 bg-[#0E1320] text-white border-t border-[#2C2C2A] safe-bottom"
       >
         <div className="grid grid-cols-5 px-1 pt-1">
           {bottomTabs.map((tab) => {

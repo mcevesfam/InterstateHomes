@@ -9,10 +9,20 @@ import {
   type FeedbackSeverity,
   type FeedbackStatus,
   type GithubDispatchStatus,
+  type HomePlanRevisionFileType,
+  type HomeTakeoffMetrics,
   type PageContext,
+  type PoKind,
+  type PoLineItem,
+  type PoSelectionItem,
+  type QuoteAttachmentType,
+  type QuoteCostCodeSplit,
+  type QuoteKind,
+  type QuoteOptionItem,
   type SystemSettingsConfig,
   type UserRole,
 } from '@interstate/shared';
+import { mockBufferStore } from '../services/storage.js';
 
 export interface DemoUser {
   id: string;
@@ -42,10 +52,33 @@ export interface DemoHome {
   stories: number;
   roofPitch: string;
   exteriorFinishMix: string;
+  modelName?: string | null;
+  parcelNumber?: string | null;
+  zoning?: string | null;
+  lotAreaSqFt?: number | null;
+  lotPriceCents?: number | null;
+  porchSqFt?: number | null;
+  rearPorchSqFt?: number | null;
+  takeoffMetrics?: HomeTakeoffMetrics | null;
   stage: 'plan_intake' | 'estimating' | 'quotes_out' | 'pos_esign' | 'live_budget';
   soldAmountCents: number | null;
   planRevision: string;
   createdAt: string;
+}
+
+export interface DemoHomePlanRevision {
+  id: string;
+  homeId: string;
+  revisionLabel: string;
+  fileType: HomePlanRevisionFileType;
+  fileName: string;
+  contentType: string;
+  fileSizeBytes: number;
+  storageKey: string;
+  isRedline: boolean;
+  notes: string | null;
+  uploadedBy: string | null;
+  uploadedAt: string;
 }
 
 export interface DemoSubcontractor {
@@ -96,6 +129,7 @@ export interface DemoEstimateLine {
   pricingSource: 'sub' | 'supplier' | 'fixed' | 'allowance' | 'none';
   selectedSubId: string | null;
   selectedSubName: string | null;
+  baseBudgetCents?: number | null;
   unitPriceCents: number;
   extendedCents: number;
   isAllowanceOrFixed: boolean;
@@ -123,6 +157,20 @@ export interface DemoQuote {
   status: 'sent' | 'sub_adjusted' | 'accepted' | 'rejected';
   responseDeadline: string;
   quotedTotalCents: number;
+  quoteKind?: QuoteKind;
+  revisionNumber?: number;
+  parentQuoteId?: string | null;
+  vendorQuoteNumber?: string | null;
+  vendorQuoteDate?: string | null;
+  validUntil?: string | null;
+  baseAmountCents?: number;
+  taxCents?: number;
+  deliveryCents?: number;
+  allowanceCents?: number;
+  paymentTerms?: string | null;
+  exclusions?: string | null;
+  options?: QuoteOptionItem[];
+  costCodeSplits?: QuoteCostCodeSplit[];
   rounds: Array<{
     roundNumber: number;
     actorType: 'estimator' | 'subcontractor';
@@ -131,6 +179,19 @@ export interface DemoQuote {
     comment: string;
     createdAt: string;
   }>;
+}
+
+export interface DemoQuoteAttachment {
+  id: string;
+  quoteId: string;
+  attachmentType: QuoteAttachmentType;
+  fileName: string;
+  contentType: string;
+  fileSizeBytes: number;
+  storageKey: string;
+  revisionLabel: string;
+  uploadedBy: string | null;
+  uploadedAt: string;
 }
 
 export interface DemoPurchaseOrder {
@@ -142,6 +203,13 @@ export interface DemoPurchaseOrder {
   costCodeName: string;
   subCompanyId: string;
   subName: string;
+  quoteId?: string | null;
+  parentPoId?: string | null;
+  poKind?: PoKind;
+  poTitle?: string | null;
+  scheduledCompletion?: string | null;
+  selections?: PoSelectionItem[];
+  lineItems?: PoLineItem[];
   poType: 'subcontractor' | 'supplier';
   scopeSummary: string;
   planRevision: string;
@@ -281,6 +349,7 @@ function buildInitialEstimateLinesForHome(home: DemoHome): DemoEstimateLine[] {
       pricingSource,
       selectedSubId: preset?.subId ?? null,
       selectedSubName: preset?.subName ?? null,
+      baseBudgetCents: extendedCents,
       unitPriceCents,
       extendedCents,
       isAllowanceOrFixed: pricingSource === 'fixed' || pricingSource === 'allowance',
@@ -309,6 +378,28 @@ const initialHomes: DemoHome[] = [
     stories: 1,
     roofPitch: '5:12',
     exteriorFinishMix: 'Stucco + Stone',
+    modelName: 'Zion 2450-MD',
+    parcelNumber: 'LV-CH-0014',
+    zoning: 'R-1-8',
+    lotAreaSqFt: 9800,
+    lotPriceCents: 14_500_000,
+    porchSqFt: 185,
+    rearPorchSqFt: 320,
+    takeoffMetrics: {
+      plumbingFixtures: 14,
+      carpetSqFt: 840,
+      lvpSqFt: 1120,
+      floorTileSqFt: 340,
+      kitchenCtopSqFt: 68,
+      kitchenSplashSqFt: 42,
+      bathCtopSqFt: 38,
+      bathSplashSqFt: 18,
+      concreteFlatworkSqFt: 1850,
+      wallTileLf: 46,
+      exteriorStoneSqFt: 410,
+      exteriorLf: 224,
+      cabinetCount: 28,
+    },
     stage: 'pos_esign',
     soldAmountCents: 68_500_000,
     planRevision: 'Rev 2',
@@ -331,6 +422,28 @@ const initialHomes: DemoHome[] = [
     stories: 1,
     roofPitch: '6:12',
     exteriorFinishMix: 'Stucco + Hardie Siding',
+    modelName: 'Coral 2120-PR',
+    parcelNumber: 'HU-LK-0022',
+    zoning: 'R-1-10',
+    lotAreaSqFt: 10500,
+    lotPriceCents: 13_200_000,
+    porchSqFt: 140,
+    rearPorchSqFt: 240,
+    takeoffMetrics: {
+      plumbingFixtures: 11,
+      carpetSqFt: 720,
+      lvpSqFt: 980,
+      floorTileSqFt: 260,
+      kitchenCtopSqFt: 56,
+      kitchenSplashSqFt: 34,
+      bathCtopSqFt: 30,
+      bathSplashSqFt: 14,
+      concreteFlatworkSqFt: 1620,
+      wallTileLf: 38,
+      exteriorStoneSqFt: 290,
+      exteriorLf: 198,
+      cabinetCount: 22,
+    },
     stage: 'quotes_out',
     soldAmountCents: 59_900_000,
     planRevision: 'Rev 1',
@@ -353,6 +466,28 @@ const initialHomes: DemoHome[] = [
     stories: 2,
     roofPitch: '4:12',
     exteriorFinishMix: 'Stucco + Architectural Stone',
+    modelName: 'Copper View 3180-C',
+    parcelNumber: 'HU-NS-0008',
+    zoning: 'R-1-12',
+    lotAreaSqFt: 13400,
+    lotPriceCents: 18_500_000,
+    porchSqFt: 210,
+    rearPorchSqFt: 420,
+    takeoffMetrics: {
+      plumbingFixtures: 19,
+      carpetSqFt: 1180,
+      lvpSqFt: 1420,
+      floorTileSqFt: 480,
+      kitchenCtopSqFt: 84,
+      kitchenSplashSqFt: 52,
+      bathCtopSqFt: 58,
+      bathSplashSqFt: 28,
+      concreteFlatworkSqFt: 2420,
+      wallTileLf: 72,
+      exteriorStoneSqFt: 620,
+      exteriorLf: 286,
+      cabinetCount: 38,
+    },
     stage: 'estimating',
     soldAmountCents: 92_400_000,
     planRevision: 'Rev 1',
@@ -375,6 +510,28 @@ const initialHomes: DemoHome[] = [
     stories: 1,
     roofPitch: '6:12',
     exteriorFinishMix: 'Stucco + Brick Accent',
+    modelName: 'Willow 1890-CR',
+    parcelNumber: 'HU-PS-0011',
+    zoning: 'R-1-8',
+    lotAreaSqFt: 8200,
+    lotPriceCents: 11_800_000,
+    porchSqFt: 120,
+    rearPorchSqFt: 180,
+    takeoffMetrics: {
+      plumbingFixtures: 9,
+      carpetSqFt: 640,
+      lvpSqFt: 890,
+      floorTileSqFt: 210,
+      kitchenCtopSqFt: 48,
+      kitchenSplashSqFt: 30,
+      bathCtopSqFt: 24,
+      bathSplashSqFt: 12,
+      concreteFlatworkSqFt: 1380,
+      wallTileLf: 32,
+      exteriorStoneSqFt: 240,
+      exteriorLf: 176,
+      cabinetCount: 19,
+    },
     stage: 'live_budget',
     soldAmountCents: 54_200_000,
     planRevision: 'Rev 3',
@@ -397,6 +554,14 @@ const initialHomes: DemoHome[] = [
     stories: 1,
     roofPitch: '5:12',
     exteriorFinishMix: 'Stucco + Stone',
+    modelName: 'Zion 2450-MD',
+    parcelNumber: 'LV-CH-0019',
+    zoning: 'R-1-8',
+    lotAreaSqFt: 9600,
+    lotPriceCents: 14_500_000,
+    porchSqFt: 185,
+    rearPorchSqFt: 320,
+    takeoffMetrics: null,
     stage: 'plan_intake',
     soldAmountCents: null,
     planRevision: 'Rev 1',
@@ -530,10 +695,12 @@ export interface DemoStore {
   settings: SystemSettingsConfig;
   users: DemoUser[];
   homes: DemoHome[];
+  homePlanRevisions: DemoHomePlanRevision[];
   subcontractors: DemoSubcontractor[];
   priceSheets: DemoPriceSheet[];
   estimates: Map<string, DemoEstimate>;
   quotes: DemoQuote[];
+  quoteAttachments: DemoQuoteAttachment[];
   purchaseOrders: DemoPurchaseOrder[];
   fixedBudgetEntries: Array<{ homeId: string; costCode: string; amountCents: number; note: string }>;
   jobCostBudgets: Array<{
@@ -603,6 +770,36 @@ export const demoStore: DemoStore = {
     },
   ],
   homes: initialHomes,
+  homePlanRevisions: [
+    {
+      id: 'hpr-ch14-rev2',
+      homeId: 'home-ch-14',
+      revisionLabel: 'Rev 2',
+      fileType: 'plan_set',
+      fileName: 'CH14-Zion2450-Rev2-Plans.pdf',
+      contentType: 'application/pdf',
+      fileSizeBytes: 4_250_000,
+      storageKey: 'homes/home-ch-14/plans/rev-2-ch14-zion2450.pdf',
+      isRedline: false,
+      notes: 'Updated great room coffered ceiling framing detail.',
+      uploadedBy: 'usr-amanda',
+      uploadedAt: '2026-11-12T10:15:00Z',
+    },
+    {
+      id: 'hpr-lk22-rev1',
+      homeId: 'home-lk-22',
+      revisionLabel: 'Rev 1',
+      fileType: 'plan_set',
+      fileName: 'LK22-Coral2120-Rev1-Plans.pdf',
+      contentType: 'application/pdf',
+      fileSizeBytes: 3_680_000,
+      storageKey: 'homes/home-lk-22/plans/rev-1-lk22-coral2120.pdf',
+      isRedline: false,
+      notes: 'Initial permit-ready architectural set.',
+      uploadedBy: 'usr-amanda',
+      uploadedAt: '2026-11-14T18:20:00Z',
+    },
+  ],
   subcontractors: initialSubcontractors,
   priceSheets: [
     {
@@ -676,6 +873,20 @@ export const demoStore: DemoStore = {
       status: 'sub_adjusted',
       responseDeadline: '2026-11-27',
       quotedTotalCents: 1_716_000,
+      quoteKind: 'base_bid',
+      revisionNumber: 1,
+      parentQuoteId: null,
+      vendorQuoteNumber: 'RCD-2026-411',
+      vendorQuoteDate: '2026-11-20',
+      validUntil: '2026-12-20',
+      baseAmountCents: 1_716_000,
+      taxCents: 0,
+      deliveryCents: 0,
+      allowanceCents: 0,
+      paymentTerms: 'Net 30',
+      exclusions: 'Excludes scaffolding over 14 ft.',
+      options: [],
+      costCodeSplits: [],
       rounds: [
         {
           roundNumber: 1,
@@ -706,6 +917,29 @@ export const demoStore: DemoStore = {
       status: 'sent',
       responseDeadline: '2026-11-28',
       quotedTotalCents: 1_653_600,
+      quoteKind: 'base_bid',
+      revisionNumber: 1,
+      parentQuoteId: null,
+      vendorQuoteNumber: 'ZRE-2026-118',
+      vendorQuoteDate: '2026-11-22',
+      validUntil: '2026-12-22',
+      baseAmountCents: 1_653_600,
+      taxCents: 0,
+      deliveryCents: 0,
+      allowanceCents: 0,
+      paymentTerms: 'Net 30',
+      exclusions: 'Excludes owner-supplied decorative chandeliers.',
+      options: [
+        {
+          id: 'opt-ev-charger',
+          label: '50A NEMA 14-50 EV Garage Prewire',
+          amountCents: 65_000,
+          kind: 'upgrade',
+          selected: false,
+          notes: 'Optional garage EV rough-in',
+        },
+      ],
+      costCodeSplits: [],
       rounds: [
         {
           roundNumber: 1,
@@ -718,6 +952,20 @@ export const demoStore: DemoStore = {
       ],
     },
   ],
+  quoteAttachments: [
+    {
+      id: 'qa-ch14-31-1',
+      quoteId: 'q-ch14-31',
+      attachmentType: 'bid_pdf',
+      fileName: 'RedCliffs-CH14-Drywall-Bid.pdf',
+      contentType: 'application/pdf',
+      fileSizeBytes: 245_120,
+      storageKey: 'quotes/q-ch14-31/redcliffs-ch14-drywall-bid.pdf',
+      revisionLabel: 'Rev 1',
+      uploadedBy: 'usr-tanner',
+      uploadedAt: '2026-11-23T09:16:00Z',
+    },
+  ],
   purchaseOrders: [
     {
       id: 'po-ch14-18-01',
@@ -728,6 +976,23 @@ export const demoStore: DemoStore = {
       costCodeName: 'Concrete - Foundation',
       subCompanyId: 'sub-interstate-rock',
       subName: 'Interstate Rock Products, Inc.',
+      quoteId: null,
+      parentPoId: null,
+      poKind: 'contract',
+      poTitle: 'Foundation Ready-Mix Supply',
+      scheduledCompletion: '2026-12-05',
+      selections: [],
+      lineItems: [
+        {
+          costCode: '18',
+          costType: 'Materials',
+          description: '112 CY 4000 PSI foundation ready-mix per Rev 2',
+          quantity: 112,
+          unit: 'CY',
+          unitCostCents: 16_800,
+          priceCents: 1_881_600,
+        },
+      ],
       poType: 'supplier',
       scopeSummary: '112 CY 4000 PSI foundation ready-mix per Rev 2.',
       planRevision: 'Rev 2',
@@ -747,6 +1012,23 @@ export const demoStore: DemoStore = {
       costCodeName: 'Framing - Labor',
       subCompanyId: 'sub-red-rock-framing',
       subName: 'Red Rock Framing LLC',
+      quoteId: null,
+      parentPoId: null,
+      poKind: 'contract',
+      poTitle: 'Rough Framing Labor Contract',
+      scheduledCompletion: '2026-12-18',
+      selections: [],
+      lineItems: [
+        {
+          costCode: '22',
+          costType: 'Subcontract',
+          description: 'Zion 2450 Rev 2 framing labor (3,170 total sq ft)',
+          quantity: 3170,
+          unit: 'sq ft',
+          unitCostCents: 1_050,
+          priceCents: 3_328_500,
+        },
+      ],
       poType: 'subcontractor',
       scopeSummary: 'Zion 2450 Rev 2 framing labor (3,170 total sq ft).',
       planRevision: 'Rev 2',
@@ -766,6 +1048,23 @@ export const demoStore: DemoStore = {
       costCodeName: 'Electrical',
       subCompanyId: 'sub-zion-electric',
       subName: 'Zion Ridge Electric Inc.',
+      quoteId: null,
+      parentPoId: null,
+      poKind: 'contract',
+      poTitle: 'Electrical Rough & Trim Package',
+      scheduledCompletion: '2027-01-12',
+      selections: [],
+      lineItems: [
+        {
+          costCode: '20',
+          costType: 'Subcontract',
+          description: 'Full rough-in & trim electrical package per Rev 2',
+          quantity: 2450,
+          unit: 'sq ft',
+          unitCostCents: 780,
+          priceCents: 1_911_000,
+        },
+      ],
       poType: 'subcontractor',
       scopeSummary: 'Full rough-in & trim electrical package per Rev 2.',
       planRevision: 'Rev 2',
@@ -1177,3 +1476,80 @@ export const demoStore: DemoStore = {
     getSubdivisionName: (code: string) => SUBDIVISION_NAMES[code] ?? code,
   },
 };
+
+function escapePdfLiteral(text: string): string {
+  return text
+    .replace(/[^\x20-\x7E]/g, '-')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+function buildSeededDemoPdfBuffer(title: string, lines: string[]): Buffer {
+  const streamLines = [
+    'BT',
+    '/F1 14 Tf',
+    '54 740 Td',
+    `(${escapePdfLiteral(title)}) Tj`,
+    '/F1 10 Tf',
+    ...lines.map((line) => `0 -18 Td (${escapePdfLiteral(line)}) Tj`),
+    'ET',
+  ];
+  const streamContent = streamLines.join('\n');
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${Buffer.byteLength(streamContent, 'utf8')} >>\nstream\n${streamContent}\nendstream\nendobj\n`,
+  ];
+
+  const header = '%PDF-1.4\n';
+  let body = '';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(header + body, 'utf8'));
+    body += obj;
+  }
+  const xrefStart = Buffer.byteLength(header + body, 'utf8');
+  const xrefRows = [
+    '0000000000 65535 f \n',
+    ...offsets.slice(1).map((off) => `${String(off).padStart(10, '0')} 00000 n \n`),
+  ];
+  const trailer =
+    `xref\n0 ${objects.length + 1}\n` +
+    xrefRows.join('') +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+
+  return Buffer.from(header + body + trailer, 'utf8');
+}
+
+export function seedDemoMockBuffers(): void {
+  for (const rev of demoStore.homePlanRevisions) {
+    if (!mockBufferStore.has(rev.storageKey)) {
+      mockBufferStore.set(rev.storageKey, {
+        buffer: buildSeededDemoPdfBuffer(`Interstate Homes - ${rev.fileName}`, [
+          `Home ID: ${rev.homeId}`,
+          `Revision: ${rev.revisionLabel} (${rev.fileType})`,
+          `Notes: ${rev.notes ?? 'Demo seeded plan document'}`,
+        ]),
+        contentType: rev.contentType || 'application/pdf',
+      });
+    }
+  }
+
+  for (const att of demoStore.quoteAttachments) {
+    if (!mockBufferStore.has(att.storageKey)) {
+      mockBufferStore.set(att.storageKey, {
+        buffer: buildSeededDemoPdfBuffer(`Interstate Homes - ${att.fileName}`, [
+          `Quote ID: ${att.quoteId}`,
+          `Type: ${att.attachmentType} (${att.revisionLabel})`,
+          'Seeded demo vendor quote attachment.',
+        ]),
+        contentType: att.contentType || 'application/pdf',
+      });
+    }
+  }
+}
+
+seedDemoMockBuffers();

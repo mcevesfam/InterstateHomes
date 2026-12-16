@@ -142,43 +142,66 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="min-h-[100dvh] grid lg:grid-cols-[440px_1fr] bg-[#F4F4F1] text-[#111111]">
+    <div className="h-[100dvh] overflow-y-auto overscroll-y-contain lg:h-auto lg:min-h-[100dvh] lg:overflow-visible flex flex-col lg:grid lg:grid-cols-[440px_1fr] bg-[#F4F4F1] text-[#111111]">
       {/* Brand Panel */}
-      <aside className="bg-[#111111] text-white px-5 py-6 sm:p-8 lg:p-10 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-[#2C2C2A] relative overflow-hidden">
+      <aside
+        className="shrink-0 bg-[#0E1320] text-white pt-[calc(1.5rem+env(safe-area-inset-top))] pb-6 px-5 sm:px-8 sm:pb-8 lg:p-10 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-[#1F273B] relative overflow-hidden"
+        style={{
+          backgroundImage: "url('/brand/exterior-entry-dusk.jpg')",
+          backgroundSize: 'cover',
+          backgroundPosition: 'center',
+        }}
+      >
+        {/* Official Night gradient overlay */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background:
+              'linear-gradient(180deg, rgba(14,19,32,0.30) 0%, rgba(14,19,32,0.55) 45%, rgba(14,19,32,0.94) 78%)',
+          }}
+        />
+
         {/* Architectural amber top bar */}
-        <div className="absolute inset-x-0 top-0 h-1 bg-[#FCAE1A]" />
+        <div className="absolute inset-x-0 top-[env(safe-area-inset-top)] lg:top-0 h-1 bg-[#FCAE1A] z-20" />
 
-        <div className="space-y-5 lg:space-y-8">
-          <InterstateLogo variant="dark" />
+        <div className="relative z-10 pt-2">
+          <InterstateLogo variant="dark" width={196} />
+        </div>
 
-          <div className="space-y-2.5 lg:space-y-3 pt-1 lg:pt-4">
-            <h1 className="font-display text-xl sm:text-2xl lg:text-[26px] font-bold tracking-tight leading-snug text-white">
-              Estimating, Subcontracts &amp; Live Job Cost Budgets
+        <div className="relative z-10 mt-8 sm:mt-10 lg:mt-16 space-y-6">
+          <div>
+            <p className="font-display text-[11px] font-bold uppercase tracking-[0.18em] text-[#FCAE1A]">
+              OPERATIONS PORTAL
+            </p>
+            <h1 className="font-display text-xl sm:text-2xl lg:text-[26px] font-extrabold tracking-[-0.02em] leading-snug text-white mt-2">
+              Estimating, subcontracts, and live job cost budgets
             </h1>
-            <p className="text-sm text-[#C9CED8] leading-relaxed">
+            <div className="w-[46px] h-1 bg-[#FCAE1A] mt-3" />
+            <p className="text-sm text-[#C9CED8] leading-relaxed mt-3.5">
               Authorized access for Interstate Homes estimators, project managers, administrators,
               and verified trade partners across Southern Utah.
             </p>
           </div>
-        </div>
 
-        <div className="hidden lg:block mt-10 pt-6 border-t border-[#2C2C2A] space-y-3 text-xs text-[#9D9D97]">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-[#FCAE1A] shrink-0" />
-            <span>Role-based access control &amp; immutable audit logging</span>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <Lock className="w-4 h-4 text-[#FCAE1A] shrink-0" />
-            <span>HttpOnly encrypted sessions with TOTP multi-factor verification</span>
-          </div>
-          <div className="pt-2 text-[11px] text-[#75756F]">
-            &copy; {new Date().getFullYear()} Interstate Homes &bull; St. George, Utah
+          <div className="hidden lg:block pt-5 border-t border-white/15 space-y-3 text-xs text-[#C9CED8]">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-[#FCAE1A] shrink-0" />
+              <span>Role-based access control &amp; immutable audit logging</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <Lock className="w-4 h-4 text-[#FCAE1A] shrink-0" />
+              <span>HttpOnly encrypted sessions with TOTP multi-factor verification</span>
+            </div>
+            <div className="pt-2 text-[11px] text-[#C9CED8]/80">
+              &copy; {new Date().getFullYear()} Interstate Homes &middot; 52 S 850 W, Suite 202A, Hurricane, UT 84737 &middot; 435-635-2944 &middot; myinterstatehome.com
+            </div>
           </div>
         </div>
       </aside>
 
       {/* Sign-In Form Canvas */}
-      <main className="flex items-start lg:items-center justify-center px-4 py-6 sm:p-10 safe-bottom">
+      <main className="grow shrink-0 flex items-start lg:items-center justify-center px-4 py-6 sm:p-10 safe-bottom">
         <div className="w-full max-w-md space-y-5">
           {authMode === 'demo' && !loading && !authError ? (
             <div className="rounded-lg border border-[#FCAE1A]/40 bg-[#FFF9EB] px-4 py-2 text-xs text-[#5F4200] flex items-center justify-between gap-3">
@@ -354,8 +377,8 @@ export default function LoginPage() {
           <p className="text-center text-xs text-[#5F5F5A]">
             Sessions automatically lock after inactivity per Interstate Homes security policy.
           </p>
-          <p className="lg:hidden text-center text-[11px] text-[#75756F]">
-            &copy; {new Date().getFullYear()} Interstate Homes &bull; St. George, Utah
+          <p className="lg:hidden text-center text-[11px] text-[#5F5F5A]">
+            &copy; {new Date().getFullYear()} Interstate Homes &middot; 52 S 850 W, Suite 202A, Hurricane, UT 84737 &middot; 435-635-2944 &middot; myinterstatehome.com
           </p>
         </div>
       </main>

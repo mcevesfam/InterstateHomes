@@ -1,8 +1,94 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Storage } from '@google-cloud/storage';
 
 const DEFAULT_EXPIRES_SECONDS = 300; // 5-minute private expiring links (Section 4.3)
+
+export const ALLOWED_UPLOAD_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+
+export const mockBufferStore = new Map<string, { buffer: Buffer; contentType: string }>();
+
+export function sanitizeFileName(name: string): string {
+  const base = path.posix.basename(name.replace(/\\/g, '/'));
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .slice(0, 160);
+  return cleaned.length > 0 ? cleaned : 'file';
+}
+
+export function validateAllowedMimeType(mime: string): boolean {
+  const normalized = mime.split(';')[0]?.trim().toLowerCase() ?? '';
+  return ALLOWED_UPLOAD_MIME_TYPES.has(normalized);
+}
+
+export function isSafeStorageKey(key: string): boolean {
+  if (!key || key.length > 500) return false;
+  if (key.includes('\0') || key.includes('\\') || key.startsWith('/')) return false;
+  if (key.includes('..')) return false;
+  const segments = key.split('/');
+  return segments.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
+}
+
+export function hasValidStorageKeyPrefix(key: string, expectedPrefix: string): boolean {
+  if (!expectedPrefix || expectedPrefix.includes('..') || expectedPrefix.includes('\\')) {
+    return false;
+  }
+  return isSafeStorageKey(key) && key.startsWith(expectedPrefix);
+}
+
+function getMockStorageSigningSecret(): string {
+  const configured =
+    process.env.SESSION_SECRET?.trim() || process.env.APP_ENCRYPTION_KEY?.trim();
+  if (configured) return configured;
+  const allowFallback =
+    process.env.DEMO_MODE === 'true' ||
+    process.env.NODE_ENV === 'test' ||
+    (!process.env.DATABASE_URL?.trim() && process.env.NODE_ENV !== 'production');
+  if (!allowFallback) {
+    throw new Error(
+      'SESSION_SECRET or APP_ENCRYPTION_KEY must be configured for storage URL signing.'
+    );
+  }
+  return 'dev-mock-storage-hmac-secret-change-me';
+}
+
+export function signMockStorageOperation(
+  action: 'upload' | 'download',
+  storageKey: string,
+  expiresAtEpochSec: number
+): string {
+  return crypto
+    .createHmac('sha256', getMockStorageSigningSecret())
+    .update(`${action}:${storageKey}:${expiresAtEpochSec}`)
+    .digest('hex');
+}
+
+export function verifyMockStorageSignature(
+  action: 'upload' | 'download',
+  storageKey: string,
+  expParam: string,
+  sigParam: string
+): boolean {
+  if (!expParam || !sigParam) return false;
+  const exp = Number(expParam);
+  if (!Number.isInteger(exp) || exp < Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = signMockStorageOperation(action, storageKey, exp);
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(sigParam, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
 
 let gcsStorageSingleton: Storage | null = null;
 
@@ -67,8 +153,10 @@ export async function getPresignedUploadUrl(
 
   const client = getS3Client();
   if (!client) {
+    const exp = Math.floor(Date.now() / 1000) + expiresIn;
+    const sig = signMockStorageOperation('upload', storageKey, exp);
     return {
-      url: `/api/storage/mock-upload?key=${encodeURIComponent(storageKey)}`,
+      url: `/api/storage/mock-upload?key=${encodeURIComponent(storageKey)}&exp=${exp}&sig=${encodeURIComponent(sig)}`,
       storageKey,
       expiresIn,
     };
@@ -101,8 +189,10 @@ export async function getPresignedDownloadUrl(
 
   const client = getS3Client();
   if (!client) {
+    const exp = Math.floor(Date.now() / 1000) + expiresIn;
+    const sig = signMockStorageOperation('download', storageKey, exp);
     return {
-      url: `/api/storage/mock-download?key=${encodeURIComponent(storageKey)}`,
+      url: `/api/storage/mock-download?key=${encodeURIComponent(storageKey)}&exp=${exp}&sig=${encodeURIComponent(sig)}`,
       expiresIn,
     };
   }
@@ -141,6 +231,7 @@ export async function uploadBufferToStorage(
     return { provider: 's3', storageKey };
   }
 
+  mockBufferStore.set(storageKey, { buffer, contentType });
   return { provider: 'mock', storageKey };
 }
 
@@ -183,5 +274,10 @@ export async function downloadBufferFromStorage(
     }
   }
 
-  return null;
+  const mockEntry = mockBufferStore.get(storageKey);
+  if (!mockEntry) return null;
+  return {
+    buffer: mockEntry.buffer,
+    contentType: mockEntry.contentType,
+  };
 }

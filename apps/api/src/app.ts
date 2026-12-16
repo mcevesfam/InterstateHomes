@@ -20,6 +20,7 @@ import { registerBudgetRoutes } from './routes/budgets.js';
 import { registerClarificationRoutes } from './routes/clarifications.js';
 import { registerAdminRoutes } from './routes/admin.js';
 import { registerFeedbackRoutes } from './routes/feedback.js';
+import { registerStorageRoutes } from './routes/storage.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -30,6 +31,18 @@ declare module 'fastify' {
 
 export async function buildApp() {
   const app = Fastify({ logger: false, bodyLimit: 10 * 1024 * 1024 });
+
+  for (const binaryMime of [
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'application/octet-stream',
+  ]) {
+    app.addContentTypeParser(binaryMime, { parseAs: 'buffer' }, (_req, body, done) => {
+      done(null, body);
+    });
+  }
 
   await app.register(helmet, { contentSecurityPolicy: false });
   await app.register(cookie);
@@ -139,6 +152,7 @@ export async function buildApp() {
   await registerClarificationRoutes(app);
   await registerAdminRoutes(app);
   await registerFeedbackRoutes(app);
+  await registerStorageRoutes(app);
 
   return app;
 }

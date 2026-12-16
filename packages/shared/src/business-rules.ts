@@ -251,10 +251,35 @@ export function checkSubComplianceForPO(
   };
 }
 
+export interface NormalizedQuoteTotalInput {
+  baseAmountCents: number;
+  taxCents?: number;
+  deliveryCents?: number;
+  allowanceCents?: number;
+  options?: Array<{ amountCents: number; selected: boolean }>;
+}
+
+/**
+ * Computes the normalized total in cents for a quote.
+ * Sums baseAmountCents + taxCents + deliveryCents + selected options.
+ * Note: allowanceCents is tracked as an informational breakout when already included
+ * in baseAmountCents so allowances are never double-counted.
+ */
+export function calculateNormalizedQuoteTotalCents(input: NormalizedQuoteTotalInput): number {
+  const tax = input.taxCents ?? 0;
+  const delivery = input.deliveryCents ?? 0;
+  const selectedOptionsTotal = (input.options ?? []).reduce(
+    (sum, opt) => (opt.selected ? sum + opt.amountCents : sum),
+    0
+  );
+  return input.baseAmountCents + tax + delivery + selectedOptionsTotal;
+}
+
 export interface BudgetEstimateLineInput {
   costCode: string;
   costCodeName: string;
   pricingSource: 'sub' | 'supplier' | 'fixed' | 'allowance' | 'none';
+  baseBudgetCents?: number;
   estimatedAmountCents: number;
   isAllowanceOrFixed: boolean;
 }
@@ -263,6 +288,7 @@ export interface SignedPoInput {
   costCode: string;
   totalCents: number;
   status: string; // must be 'fully_signed' to count
+  poKind?: 'contract' | 'selection_release' | 'change_order';
 }
 
 export interface FixedBudgetEntryInput {
@@ -273,27 +299,41 @@ export interface FixedBudgetEntryInput {
 export interface BudgetLineSummary {
   costCode: string;
   costCodeName: string;
+  baseBudgetCents: number;
   estimatedCents: number;
+  estimatedFinalCents: number;
   signedPoCents: number;
   fixedCents: number;
+  billsAndPosCents: number;
   finalBudgetCents: number;
   varianceCents: number;
+  varianceVsBaseCents: number;
 }
 
 export interface BudgetBuildResult {
   canApprove: boolean;
   blockingCostCodes: Array<{ costCode: string; reason: string }>;
   lines: BudgetLineSummary[];
+  baseBudgetCents: number;
+  estimatedFinalCents: number;
+  billsAndPosCents: number;
+  varianceVsBaseCents: number;
+  totalBaseBudgetCents: number;
   totalEstimatedCents: number;
+  totalEstimatedFinalCents: number;
   totalSignedPoCents: number;
   totalFixedCents: number;
+  totalBillsAndPosCents: number;
   totalFinalBudgetCents: number;
   totalVarianceCents: number;
+  totalVarianceVsBaseCents: number;
 }
 
 /**
  * Enforces SOW Section 9 Rules 7 & 8:
  * - Final budget per cost code = sum of fully signed POs + hand-entered fixed amounts. No other source.
+ * - Ignores `selection_release` POs when summing signedPoCents so $0.00 selection-release POs
+ *   never falsely satisfy or distort priced PO totals.
  * - Cannot approve while any priced line lacks a signed PO unless marked fixed or allowance.
  */
 export function calculateFinalBudget(
@@ -303,7 +343,7 @@ export function calculateFinalBudget(
 ): BudgetBuildResult {
   const poSums = new Map<string, number>();
   for (const po of pos) {
-    if (po.status === 'fully_signed') {
+    if (po.status === 'fully_signed' && po.poKind !== 'selection_release') {
       poSums.set(po.costCode, (poSums.get(po.costCode) ?? 0) + po.totalCents);
     }
   }
@@ -316,16 +356,23 @@ export function calculateFinalBudget(
   const blockingCostCodes: Array<{ costCode: string; reason: string }> = [];
   const lines: BudgetLineSummary[] = [];
 
+  let totalBaseBudgetCents = 0;
   let totalEstimatedCents = 0;
+  let totalEstimatedFinalCents = 0;
   let totalSignedPoCents = 0;
   let totalFixedCents = 0;
   let totalFinalBudgetCents = 0;
 
   for (const line of estimateLines) {
+    const baseBudgetCents = line.baseBudgetCents ?? line.estimatedAmountCents;
     const signedPoCents = poSums.get(line.costCode) ?? 0;
     const fixedCents = fixedSums.get(line.costCode) ?? 0;
-    const finalBudgetCents = signedPoCents + fixedCents;
+    const billsAndPosCents = signedPoCents + fixedCents;
+    const finalBudgetCents = billsAndPosCents;
+    const estimatedFinalCents =
+      billsAndPosCents > 0 ? billsAndPosCents : line.estimatedAmountCents;
     const varianceCents = finalBudgetCents - line.estimatedAmountCents;
+    const varianceVsBaseCents = estimatedFinalCents - baseBudgetCents;
 
     const requiresSignedPo =
       line.pricingSource !== 'none' &&
@@ -344,28 +391,45 @@ export function calculateFinalBudget(
     lines.push({
       costCode: line.costCode,
       costCodeName: line.costCodeName,
+      baseBudgetCents,
       estimatedCents: line.estimatedAmountCents,
+      estimatedFinalCents,
       signedPoCents,
       fixedCents,
+      billsAndPosCents,
       finalBudgetCents,
       varianceCents,
+      varianceVsBaseCents,
     });
 
+    totalBaseBudgetCents += baseBudgetCents;
     totalEstimatedCents += line.estimatedAmountCents;
+    totalEstimatedFinalCents += estimatedFinalCents;
     totalSignedPoCents += signedPoCents;
     totalFixedCents += fixedCents;
     totalFinalBudgetCents += finalBudgetCents;
   }
 
+  const totalBillsAndPosCents = totalFinalBudgetCents;
+  const totalVarianceVsBaseCents = totalEstimatedFinalCents - totalBaseBudgetCents;
+
   return {
     canApprove: blockingCostCodes.length === 0,
     blockingCostCodes,
     lines,
+    baseBudgetCents: totalBaseBudgetCents,
+    estimatedFinalCents: totalEstimatedFinalCents,
+    billsAndPosCents: totalBillsAndPosCents,
+    varianceVsBaseCents: totalVarianceVsBaseCents,
+    totalBaseBudgetCents,
     totalEstimatedCents,
+    totalEstimatedFinalCents,
     totalSignedPoCents,
     totalFixedCents,
+    totalBillsAndPosCents,
     totalFinalBudgetCents,
     totalVarianceCents: totalFinalBudgetCents - totalEstimatedCents,
+    totalVarianceVsBaseCents,
   };
 }
 

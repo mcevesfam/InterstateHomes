@@ -1,7 +1,21 @@
-import type { FastifyInstance } from 'fastify';
-import { asc, desc, eq, inArray } from 'drizzle-orm';
-import { COST_CODES, canAccess, createHomeSchema } from '@interstate/shared';
-import { demoStore } from '../data/demo-store.js';
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { z } from 'zod';
+import {
+  COST_CODES,
+  DEFAULT_SYSTEM_SETTINGS,
+  canAccess,
+  createHomePlanRevisionSchema,
+  createHomeSchema,
+  updateHomeSchema,
+  type HomeTakeoffMetrics,
+} from '@interstate/shared';
+import {
+  demoStore,
+  type DemoHome,
+  type DemoHomePlanRevision,
+} from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
 import {
   costCodes,
@@ -13,9 +27,198 @@ import {
   purchaseOrders,
   quotes,
   subdivisions,
+  systemSettings,
 } from '../db/schema/index.js';
 import { isUsingDemoStore, requirePermission } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
+import {
+  getPresignedDownloadUrl,
+  getPresignedUploadUrl,
+  hasValidStorageKeyPrefix,
+  isSafeStorageKey,
+  sanitizeFileName,
+  validateAllowedMimeType,
+  validateUploadSize,
+} from '../services/storage.js';
+
+const revisionUploadUrlSchema = z.object({
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().nonnegative(),
+});
+
+function normalizeMimeType(mime: string): string {
+  return mime.split(';')[0]?.trim().toLowerCase() ?? mime.trim().toLowerCase();
+}
+
+function normalizeOptionalText(val: string | null | undefined): string | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeTakeoffMetrics(
+  val: HomeTakeoffMetrics | null | undefined
+): HomeTakeoffMetrics | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null || Object.keys(val).length === 0) return null;
+  return val;
+}
+
+function serializeDemoHome(
+  h: DemoHome,
+  canSeeInternal: boolean,
+  latestRevision?: string
+) {
+  return {
+    ...h,
+    modelName: h.modelName ?? null,
+    parcelNumber: h.parcelNumber ?? null,
+    zoning: h.zoning ?? null,
+    lotAreaSqFt: h.lotAreaSqFt ?? null,
+    lotPriceCents: canSeeInternal ? (h.lotPriceCents ?? null) : null,
+    porchSqFt: h.porchSqFt ?? null,
+    rearPorchSqFt: h.rearPorchSqFt ?? null,
+    takeoffMetrics: h.takeoffMetrics ?? null,
+    soldAmountCents: canSeeInternal ? h.soldAmountCents : null,
+    planRevision: latestRevision ?? h.planRevision,
+  };
+}
+
+function serializeDbHome(
+  h: typeof homes.$inferSelect,
+  subdivisionName: string,
+  planRevision: string,
+  canSeeInternal: boolean
+) {
+  return {
+    id: h.id,
+    homeCode: h.homeCode,
+    subdivisionCode: h.subdivisionCode,
+    subdivisionName,
+    lot: h.lot,
+    address: h.address,
+    planName: h.planName,
+    elevation: h.elevation,
+    garageHanding: h.garageHanding,
+    finishedSqFt: h.finishedSqFt,
+    garageSqFt: h.garageSqFt,
+    bedrooms: h.bedrooms,
+    baths: Number(h.baths),
+    stories: h.stories,
+    roofPitch: h.roofPitch,
+    exteriorFinishMix: h.exteriorFinishMix,
+    modelName: h.modelName ?? null,
+    parcelNumber: h.parcelNumber ?? null,
+    zoning: h.zoning ?? null,
+    lotAreaSqFt: h.lotAreaSqFt ?? null,
+    lotPriceCents: canSeeInternal ? (h.lotPriceCents ?? null) : null,
+    porchSqFt: h.porchSqFt ?? null,
+    rearPorchSqFt: h.rearPorchSqFt ?? null,
+    takeoffMetrics: h.takeoffMetricsJson ?? null,
+    stage: h.stage,
+    soldAmountCents: canSeeInternal ? h.soldAmountCents : null,
+    planRevision,
+    createdAt: h.createdAt.toISOString(),
+  };
+}
+
+function serializeRevision(r: DemoHomePlanRevision | typeof homePlanRevisions.$inferSelect) {
+  return {
+    id: r.id,
+    homeId: r.homeId,
+    revisionLabel: r.revisionLabel,
+    fileType: r.fileType,
+    fileName: r.fileName,
+    contentType: r.contentType,
+    fileSizeBytes: r.fileSizeBytes,
+    storageKey: r.storageKey,
+    isRedline: r.isRedline,
+    notes: r.notes ?? null,
+    uploadedBy: r.uploadedBy ?? null,
+    uploadedAt: typeof r.uploadedAt === 'string' ? r.uploadedAt : r.uploadedAt.toISOString(),
+  };
+}
+
+async function getMaxPlanUploadMb(): Promise<number> {
+  if (isUsingDemoStore()) {
+    return demoStore.settings.maxPlanUploadMb;
+  }
+  const db = getDb();
+  const [row] = await db
+    .select({ maxPlanUploadMb: systemSettings.maxPlanUploadMb })
+    .from(systemSettings)
+    .where(eq(systemSettings.id, 'default'))
+    .limit(1);
+  return row?.maxPlanUploadMb ?? DEFAULT_SYSTEM_SETTINGS.maxPlanUploadMb;
+}
+
+type HomeAccessResult =
+  | { ok: false; status: 403 | 404; error: string }
+  | { ok: true; mode: 'demo'; home: DemoHome }
+  | { ok: true; mode: 'db'; home: typeof homes.$inferSelect };
+
+async function verifyHomeAccess(
+  homeId: string,
+  actor: FastifyRequest['actor']
+): Promise<HomeAccessResult> {
+  if (actor.role === 'homeowner') {
+    return { ok: false, status: 403, error: 'Forbidden' };
+  }
+
+  if (isUsingDemoStore()) {
+    const home = demoStore.homes.find((h) => h.id === homeId);
+    if (!home) {
+      return { ok: false, status: 404, error: 'HomeNotFound' };
+    }
+    if (actor.role === 'subcontractor') {
+      const subId = actor.subCompanyId;
+      const assigned =
+        Boolean(subId) &&
+        (demoStore.quotes.some((q) => q.homeId === homeId && q.subCompanyId === subId) ||
+          demoStore.purchaseOrders.some((p) => p.homeId === homeId && p.subCompanyId === subId));
+      if (!assigned) {
+        return { ok: false, status: 403, error: 'Forbidden' };
+      }
+    }
+    return { ok: true, mode: 'demo', home };
+  }
+
+  if (!isValidUuid(homeId)) {
+    return { ok: false, status: 404, error: 'HomeNotFound' };
+  }
+
+  const db = getDb();
+  const [home] = await db.select().from(homes).where(eq(homes.id, homeId)).limit(1);
+  if (!home) {
+    return { ok: false, status: 404, error: 'HomeNotFound' };
+  }
+
+  if (actor.role === 'subcontractor') {
+    if (!isValidUuid(actor.subCompanyId)) {
+      return { ok: false, status: 403, error: 'Forbidden' };
+    }
+    const subId = actor.subCompanyId;
+    const [matchingQ, matchingP] = await Promise.all([
+      db
+        .select({ id: quotes.id })
+        .from(quotes)
+        .where(and(eq(quotes.homeId, homeId), eq(quotes.subCompanyId, subId)))
+        .limit(1),
+      db
+        .select({ id: purchaseOrders.id })
+        .from(purchaseOrders)
+        .where(and(eq(purchaseOrders.homeId, homeId), eq(purchaseOrders.subCompanyId, subId)))
+        .limit(1),
+    ]);
+    if (matchingQ.length === 0 && matchingP.length === 0) {
+      return { ok: false, status: 403, error: 'Forbidden' };
+    }
+  }
+
+  return { ok: true, mode: 'db', home };
+}
 
 export async function registerHomesRoutes(app: FastifyInstance) {
   app.get('/api/homes', { schema: { tags: ['Homes & Plans'] } }, async (request, reply) => {
@@ -35,11 +238,19 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         ]);
         visibleHomes = demoStore.homes.filter((h) => allowedHomeIds.has(h.id));
       }
+      const latestRevByHome = new Map<string, string>();
+      const sortedRevs = [...demoStore.homePlanRevisions].sort((a, b) =>
+        b.uploadedAt.localeCompare(a.uploadedAt)
+      );
+      for (const r of sortedRevs) {
+        if (!latestRevByHome.has(r.homeId)) {
+          latestRevByHome.set(r.homeId, r.revisionLabel);
+        }
+      }
       return {
-        homes: visibleHomes.map((h) => ({
-          ...h,
-          soldAmountCents: canSeeInternal ? h.soldAmountCents : null,
-        })),
+        homes: visibleHomes.map((h) =>
+          serializeDemoHome(h, canSeeInternal, latestRevByHome.get(h.id))
+        ),
       };
     }
 
@@ -88,115 +299,37 @@ export async function registerHomesRoutes(app: FastifyInstance) {
     }
 
     return {
-      homes: homeRows.map((h) => ({
-        id: h.id,
-        homeCode: h.homeCode,
-        subdivisionCode: h.subdivisionCode,
-        subdivisionName: subMap.get(h.subdivisionCode) ?? h.subdivisionCode,
-        lot: h.lot,
-        address: h.address,
-        planName: h.planName,
-        elevation: h.elevation,
-        garageHanding: h.garageHanding,
-        finishedSqFt: h.finishedSqFt,
-        garageSqFt: h.garageSqFt,
-        bedrooms: h.bedrooms,
-        baths: Number(h.baths),
-        stories: h.stories,
-        roofPitch: h.roofPitch,
-        exteriorFinishMix: h.exteriorFinishMix,
-        stage: h.stage,
-        soldAmountCents: canSeeInternal ? h.soldAmountCents : null,
-        planRevision: latestRevByHome.get(h.id) ?? 'Rev 1',
-        createdAt: h.createdAt.toISOString(),
-      })),
+      homes: homeRows.map((h) =>
+        serializeDbHome(
+          h,
+          subMap.get(h.subdivisionCode) ?? h.subdivisionCode,
+          latestRevByHome.get(h.id) ?? 'Rev 1',
+          canSeeInternal
+        )
+      ),
     };
   });
 
   app.get('/api/homes/:id', { schema: { tags: ['Homes & Plans'] } }, async (request, reply) => {
-    if (request.actor.role === 'homeowner') {
-      return reply.status(403).send({ error: 'Forbidden' });
-    }
     const { id } = request.params as { id: string };
     const canSeeInternal = canAccess(request.actor.role, 'financials:view_internal');
 
-    if (isUsingDemoStore()) {
-      const home = demoStore.homes.find((h) => h.id === id);
-      if (!home) return reply.status(404).send({ error: 'HomeNotFound' });
+    const access = await verifyHomeAccess(id, request.actor);
+    if (!access.ok) {
+      return reply.status(access.status).send({ error: access.error });
+    }
 
-      if (request.actor.role === 'subcontractor') {
-        const subId = request.actor.subCompanyId;
-        const assigned =
-          Boolean(subId) &&
-          (demoStore.quotes.some((q) => q.homeId === id && q.subCompanyId === subId) ||
-            demoStore.purchaseOrders.some((p) => p.homeId === id && p.subCompanyId === subId));
-        if (!assigned) {
-          return reply.status(403).send({ error: 'Forbidden' });
-        }
-      }
-
+    if (access.mode === 'demo') {
+      const latestRev = [...demoStore.homePlanRevisions]
+        .filter((r) => r.homeId === id)
+        .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt))[0];
       return {
-        home: {
-          ...home,
-          soldAmountCents: canSeeInternal ? home.soldAmountCents : null,
-        },
+        home: serializeDemoHome(access.home, canSeeInternal, latestRev?.revisionLabel),
       };
     }
 
-    if (!isValidUuid(id)) {
-      return reply.status(404).send({ error: 'HomeNotFound' });
-    }
-
     const db = getDb();
-    const [home] = await db.select().from(homes).where(eq(homes.id, id)).limit(1);
-    if (!home) return reply.status(404).send({ error: 'HomeNotFound' });
-
-    if (request.actor.role === 'subcontractor') {
-      if (!isValidUuid(request.actor.subCompanyId)) {
-        return reply.status(403).send({ error: 'Forbidden' });
-      }
-      const [subQuotes, subPos] = await Promise.all([
-        db
-          .select({ id: quotes.id })
-          .from(quotes)
-          .where(eq(quotes.subCompanyId, request.actor.subCompanyId)),
-        db
-          .select({ id: purchaseOrders.id })
-          .from(purchaseOrders)
-          .where(eq(purchaseOrders.subCompanyId, request.actor.subCompanyId)),
-      ]);
-      const [matchingQ, matchingP] = await Promise.all([
-        subQuotes.length > 0
-          ? db.select({ homeId: quotes.homeId }).from(quotes).where(eq(quotes.homeId, id))
-          : Promise.resolve([]),
-        subPos.length > 0
-          ? db
-              .select({ homeId: purchaseOrders.homeId })
-              .from(purchaseOrders)
-              .where(eq(purchaseOrders.homeId, id))
-          : Promise.resolve([]),
-      ]);
-      // Verify exact (homeId, subCompanyId) link
-      const [exactQ, exactP] = await Promise.all([
-        db
-          .select({ id: quotes.id })
-          .from(quotes)
-          .where(eq(quotes.homeId, id)),
-        db
-          .select({ id: purchaseOrders.id })
-          .from(purchaseOrders)
-          .where(eq(purchaseOrders.homeId, id)),
-      ]);
-      const subQuoteIds = new Set(subQuotes.map((q) => q.id));
-      const subPoIds = new Set(subPos.map((p) => p.id));
-      const assigned =
-        (matchingQ.length > 0 && exactQ.some((q) => subQuoteIds.has(q.id))) ||
-        (matchingP.length > 0 && exactP.some((p) => subPoIds.has(p.id)));
-      if (!assigned) {
-        return reply.status(403).send({ error: 'Forbidden' });
-      }
-    }
-
+    const home = access.home;
     const [[sub], [latestRev]] = await Promise.all([
       db
         .select()
@@ -212,28 +345,12 @@ export async function registerHomesRoutes(app: FastifyInstance) {
     ]);
 
     return {
-      home: {
-        id: home.id,
-        homeCode: home.homeCode,
-        subdivisionCode: home.subdivisionCode,
-        subdivisionName: sub?.name ?? home.subdivisionCode,
-        lot: home.lot,
-        address: home.address,
-        planName: home.planName,
-        elevation: home.elevation,
-        garageHanding: home.garageHanding,
-        finishedSqFt: home.finishedSqFt,
-        garageSqFt: home.garageSqFt,
-        bedrooms: home.bedrooms,
-        baths: Number(home.baths),
-        stories: home.stories,
-        roofPitch: home.roofPitch,
-        exteriorFinishMix: home.exteriorFinishMix,
-        stage: home.stage,
-        soldAmountCents: canSeeInternal ? home.soldAmountCents : null,
-        planRevision: latestRev?.revisionLabel ?? 'Rev 1',
-        createdAt: home.createdAt.toISOString(),
-      },
+      home: serializeDbHome(
+        home,
+        sub?.name ?? home.subdivisionCode,
+        latestRev?.revisionLabel ?? 'Rev 1',
+        canSeeInternal
+      ),
     };
   });
 
@@ -249,6 +366,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
       }
       const d = parsed.data;
+      const canSeeInternal = canAccess(request.actor.role, 'financials:view_internal');
       const subCode = d.subdivisionCode.trim().toUpperCase();
       const homeCode = `${subCode} ${d.lot.trim()}`;
 
@@ -258,7 +376,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         }
 
         const id = `home-${subCode.toLowerCase()}-${d.lot.trim().toLowerCase()}-${Date.now().toString(36)}`;
-        const newHome = {
+        const newHome: DemoHome = {
           id,
           homeCode,
           subdivisionCode: subCode,
@@ -275,6 +393,14 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           stories: d.stories,
           roofPitch: d.roofPitch,
           exteriorFinishMix: d.exteriorFinishMix,
+          modelName: d.modelName ?? null,
+          parcelNumber: d.parcelNumber ?? null,
+          zoning: d.zoning ?? null,
+          lotAreaSqFt: d.lotAreaSqFt ?? null,
+          lotPriceCents: canSeeInternal ? (d.lotPriceCents ?? null) : null,
+          porchSqFt: d.porchSqFt ?? null,
+          rearPorchSqFt: d.rearPorchSqFt ?? null,
+          takeoffMetrics: d.takeoffMetrics ?? null,
           stage: 'plan_intake' as const,
           soldAmountCents: null,
           planRevision: 'Rev 1',
@@ -316,10 +442,16 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           entityId: homeCode,
           homeId: id,
           ipAddress: request.ip,
-          afterValues: { homeCode, planName: d.planName, finishedSqFt: d.finishedSqFt },
+          afterValues: {
+            homeCode,
+            planName: d.planName,
+            finishedSqFt: d.finishedSqFt,
+            modelName: newHome.modelName,
+            parcelNumber: newHome.parcelNumber,
+          },
         });
 
-        return reply.status(201).send({ home: newHome });
+        return reply.status(201).send({ home: serializeDemoHome(newHome, canSeeInternal) });
       }
 
       // Postgres mode
@@ -377,6 +509,14 @@ export async function registerHomesRoutes(app: FastifyInstance) {
             plateHeightFt: String(d.plateHeightFt),
             roofPitch: d.roofPitch,
             exteriorFinishMix: d.exteriorFinishMix,
+            modelName: d.modelName ?? null,
+            parcelNumber: d.parcelNumber ?? null,
+            zoning: d.zoning ?? null,
+            lotAreaSqFt: d.lotAreaSqFt ?? null,
+            lotPriceCents: canSeeInternal ? (d.lotPriceCents ?? null) : null,
+            porchSqFt: d.porchSqFt ?? null,
+            rearPorchSqFt: d.rearPorchSqFt ?? null,
+            takeoffMetricsJson: d.takeoffMetrics ?? null,
             stage: 'plan_intake',
             soldAmountCents: null,
             createdBy: isValidUuid(request.actor.userId) ? request.actor.userId : null,
@@ -426,33 +566,475 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         entityId: homeCode,
         homeId: createdHome.id,
         ipAddress: request.ip,
-        afterValues: { homeCode, planName: d.planName, finishedSqFt: d.finishedSqFt },
+        afterValues: {
+          homeCode,
+          planName: d.planName,
+          finishedSqFt: d.finishedSqFt,
+          modelName: createdHome.modelName,
+          parcelNumber: createdHome.parcelNumber,
+        },
       });
 
       return reply.status(201).send({
-        home: {
-          id: createdHome.id,
-          homeCode: createdHome.homeCode,
-          subdivisionCode: createdHome.subdivisionCode,
-          subdivisionName: subdivision.name,
-          lot: createdHome.lot,
-          address: createdHome.address,
-          planName: createdHome.planName,
-          elevation: createdHome.elevation,
-          garageHanding: createdHome.garageHanding,
-          finishedSqFt: createdHome.finishedSqFt,
-          garageSqFt: createdHome.garageSqFt,
-          bedrooms: createdHome.bedrooms,
-          baths: Number(createdHome.baths),
-          stories: createdHome.stories,
-          roofPitch: createdHome.roofPitch,
-          exteriorFinishMix: createdHome.exteriorFinishMix,
-          stage: createdHome.stage,
-          soldAmountCents: null,
-          planRevision: 'Rev 1',
-          createdAt: createdHome.createdAt.toISOString(),
+        home: serializeDbHome(createdHome, subdivision.name, 'Rev 1', canSeeInternal),
+      });
+    }
+  );
+
+  app.patch(
+    '/api/homes/:id',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: { tags: ['Homes & Plans'], summary: 'Update home specs and LK 25 takeoff metrics' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = updateHomeSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const d = parsed.data;
+      const canSeeInternal = canAccess(request.actor.role, 'financials:view_internal');
+
+      if (isUsingDemoStore()) {
+        const home = demoStore.homes.find((h) => h.id === id);
+        if (!home) {
+          return reply.status(404).send({ error: 'HomeNotFound' });
+        }
+
+        const beforeValues: Record<string, unknown> = {
+          address: home.address,
+          planName: home.planName,
+          finishedSqFt: home.finishedSqFt,
+          modelName: home.modelName ?? null,
+          parcelNumber: home.parcelNumber ?? null,
+          zoning: home.zoning ?? null,
+          lotAreaSqFt: home.lotAreaSqFt ?? null,
+          lotPriceCents: home.lotPriceCents ?? null,
+          porchSqFt: home.porchSqFt ?? null,
+          rearPorchSqFt: home.rearPorchSqFt ?? null,
+          takeoffMetrics: home.takeoffMetrics ?? null,
+        };
+
+        if (d.address !== undefined) home.address = d.address;
+        if (d.planName !== undefined) home.planName = d.planName;
+        if (d.elevation !== undefined) home.elevation = d.elevation;
+        if (d.garageHanding !== undefined) home.garageHanding = d.garageHanding;
+        if (d.finishedSqFt !== undefined) home.finishedSqFt = d.finishedSqFt;
+        if (d.garageSqFt !== undefined) home.garageSqFt = d.garageSqFt;
+        if (d.bedrooms !== undefined) home.bedrooms = d.bedrooms;
+        if (d.baths !== undefined) home.baths = d.baths;
+        if (d.stories !== undefined) home.stories = d.stories;
+        if (d.roofPitch !== undefined) home.roofPitch = d.roofPitch;
+        if (d.exteriorFinishMix !== undefined) home.exteriorFinishMix = d.exteriorFinishMix;
+        if (d.modelName !== undefined) home.modelName = normalizeOptionalText(d.modelName) ?? null;
+        if (d.parcelNumber !== undefined) home.parcelNumber = normalizeOptionalText(d.parcelNumber) ?? null;
+        if (d.zoning !== undefined) home.zoning = normalizeOptionalText(d.zoning) ?? null;
+        if (d.lotAreaSqFt !== undefined) home.lotAreaSqFt = d.lotAreaSqFt;
+        if (canSeeInternal && d.lotPriceCents !== undefined) home.lotPriceCents = d.lotPriceCents;
+        if (d.porchSqFt !== undefined) home.porchSqFt = d.porchSqFt;
+        if (d.rearPorchSqFt !== undefined) home.rearPorchSqFt = d.rearPorchSqFt;
+        if (d.takeoffMetrics !== undefined) {
+          home.takeoffMetrics = normalizeTakeoffMetrics(d.takeoffMetrics) ?? null;
+        }
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'HOME_UPDATED',
+          entityType: 'home',
+          entityId: home.homeCode,
+          homeId: home.id,
+          ipAddress: request.ip,
+          beforeValues,
+          afterValues: {
+            address: home.address,
+            planName: home.planName,
+            finishedSqFt: home.finishedSqFt,
+            modelName: home.modelName ?? null,
+            parcelNumber: home.parcelNumber ?? null,
+            zoning: home.zoning ?? null,
+            lotAreaSqFt: home.lotAreaSqFt ?? null,
+            lotPriceCents: home.lotPriceCents ?? null,
+            porchSqFt: home.porchSqFt ?? null,
+            rearPorchSqFt: home.rearPorchSqFt ?? null,
+            takeoffMetrics: home.takeoffMetrics ?? null,
+          },
+        });
+
+        const latestRev = [...demoStore.homePlanRevisions]
+          .filter((r) => r.homeId === id)
+          .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt))[0];
+
+        return { home: serializeDemoHome(home, canSeeInternal, latestRev?.revisionLabel) };
+      }
+
+      if (!isValidUuid(id)) {
+        return reply.status(404).send({ error: 'HomeNotFound' });
+      }
+
+      const db = getDb();
+      const [existing] = await db.select().from(homes).where(eq(homes.id, id)).limit(1);
+      if (!existing) {
+        return reply.status(404).send({ error: 'HomeNotFound' });
+      }
+
+      const updates: {
+        address?: string;
+        planName?: string;
+        elevation?: string;
+        garageHanding?: string;
+        optionsJson?: string[];
+        finishedSqFt?: number;
+        garageSqFt?: number;
+        bedrooms?: number;
+        baths?: string;
+        stories?: number;
+        plateHeightFt?: string;
+        roofPitch?: string;
+        exteriorFinishMix?: string;
+        modelName?: string | null;
+        parcelNumber?: string | null;
+        zoning?: string | null;
+        lotAreaSqFt?: number | null;
+        lotPriceCents?: number | null;
+        porchSqFt?: number | null;
+        rearPorchSqFt?: number | null;
+        takeoffMetricsJson?: HomeTakeoffMetrics | null;
+        updatedAt: Date;
+      } = { updatedAt: new Date() };
+
+      if (d.address !== undefined) updates.address = d.address;
+      if (d.planName !== undefined) updates.planName = d.planName;
+      if (d.elevation !== undefined) updates.elevation = d.elevation;
+      if (d.garageHanding !== undefined) updates.garageHanding = d.garageHanding;
+      if (d.optionsSelected !== undefined) updates.optionsJson = d.optionsSelected;
+      if (d.finishedSqFt !== undefined) updates.finishedSqFt = d.finishedSqFt;
+      if (d.garageSqFt !== undefined) updates.garageSqFt = d.garageSqFt;
+      if (d.bedrooms !== undefined) updates.bedrooms = d.bedrooms;
+      if (d.baths !== undefined) updates.baths = String(d.baths);
+      if (d.stories !== undefined) updates.stories = d.stories;
+      if (d.plateHeightFt !== undefined) updates.plateHeightFt = String(d.plateHeightFt);
+      if (d.roofPitch !== undefined) updates.roofPitch = d.roofPitch;
+      if (d.exteriorFinishMix !== undefined) updates.exteriorFinishMix = d.exteriorFinishMix;
+      if (d.modelName !== undefined) updates.modelName = normalizeOptionalText(d.modelName);
+      if (d.parcelNumber !== undefined) updates.parcelNumber = normalizeOptionalText(d.parcelNumber);
+      if (d.zoning !== undefined) updates.zoning = normalizeOptionalText(d.zoning);
+      if (d.lotAreaSqFt !== undefined) updates.lotAreaSqFt = d.lotAreaSqFt;
+      if (canSeeInternal && d.lotPriceCents !== undefined) updates.lotPriceCents = d.lotPriceCents;
+      if (d.porchSqFt !== undefined) updates.porchSqFt = d.porchSqFt;
+      if (d.rearPorchSqFt !== undefined) updates.rearPorchSqFt = d.rearPorchSqFt;
+      if (d.takeoffMetrics !== undefined) {
+        updates.takeoffMetricsJson = normalizeTakeoffMetrics(d.takeoffMetrics);
+      }
+
+      const [updated] = await db
+        .update(homes)
+        .set(updates)
+        .where(eq(homes.id, id))
+        .returning();
+
+      const [[sub], [latestRev]] = await Promise.all([
+        db
+          .select()
+          .from(subdivisions)
+          .where(eq(subdivisions.code, updated!.subdivisionCode))
+          .limit(1),
+        db
+          .select()
+          .from(homePlanRevisions)
+          .where(eq(homePlanRevisions.homeId, id))
+          .orderBy(desc(homePlanRevisions.uploadedAt))
+          .limit(1),
+      ]);
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'HOME_UPDATED',
+        entityType: 'home',
+        entityId: updated!.homeCode,
+        homeId: id,
+        ipAddress: request.ip,
+        beforeValues: {
+          address: existing.address,
+          planName: existing.planName,
+          finishedSqFt: existing.finishedSqFt,
+          modelName: existing.modelName,
+          parcelNumber: existing.parcelNumber,
+          zoning: existing.zoning,
+          lotAreaSqFt: existing.lotAreaSqFt,
+          lotPriceCents: existing.lotPriceCents,
+          porchSqFt: existing.porchSqFt,
+          rearPorchSqFt: existing.rearPorchSqFt,
+          takeoffMetrics: existing.takeoffMetricsJson,
+        },
+        afterValues: {
+          address: updated!.address,
+          planName: updated!.planName,
+          finishedSqFt: updated!.finishedSqFt,
+          modelName: updated!.modelName,
+          parcelNumber: updated!.parcelNumber,
+          zoning: updated!.zoning,
+          lotAreaSqFt: updated!.lotAreaSqFt,
+          lotPriceCents: updated!.lotPriceCents,
+          porchSqFt: updated!.porchSqFt,
+          rearPorchSqFt: updated!.rearPorchSqFt,
+          takeoffMetrics: updated!.takeoffMetricsJson,
         },
       });
+
+      return {
+        home: serializeDbHome(
+          updated!,
+          sub?.name ?? updated!.subdivisionCode,
+          latestRev?.revisionLabel ?? 'Rev 1',
+          canSeeInternal
+        ),
+      };
+    }
+  );
+
+  app.get(
+    '/api/homes/:id/revisions',
+    { schema: { tags: ['Homes & Plans'], summary: 'List plan and redline revisions for a home' } },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      if (access.mode === 'demo') {
+        const rows = demoStore.homePlanRevisions
+          .filter((r) => r.homeId === id)
+          .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
+        return { revisions: rows.map(serializeRevision) };
+      }
+
+      const db = getDb();
+      const rows = await db
+        .select()
+        .from(homePlanRevisions)
+        .where(eq(homePlanRevisions.homeId, id))
+        .orderBy(desc(homePlanRevisions.uploadedAt));
+      return { revisions: rows.map(serializeRevision) };
+    }
+  );
+
+  app.post(
+    '/api/homes/:id/revisions/upload-url',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: { tags: ['Homes & Plans'], summary: 'Generate presigned upload URL for a plan or redline revision' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      const parsed = revisionUploadUrlSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+
+      const { fileName, contentType, fileSizeBytes } = parsed.data;
+      const normalizedContentType = normalizeMimeType(contentType);
+      if (!validateAllowedMimeType(normalizedContentType)) {
+        return reply.status(400).send({
+          error: 'UnsupportedMediaType',
+          message:
+            'Only PDF, PNG, JPEG, and WebP files are allowed (application/pdf, image/png, image/jpeg, image/webp).',
+        });
+      }
+
+      const maxPlanUploadMb = await getMaxPlanUploadMb();
+      try {
+        validateUploadSize(fileSizeBytes, maxPlanUploadMb);
+      } catch (err) {
+        return reply.status(413).send({
+          error: 'PayloadTooLarge',
+          message: err instanceof Error ? err.message : 'File exceeds maximum upload size.',
+        });
+      }
+
+      const sanitizedFileName = sanitizeFileName(fileName);
+      const storageKey = `homes/${id}/plans/${crypto.randomUUID()}-${sanitizedFileName}`;
+      const { url: uploadUrl, expiresIn } = await getPresignedUploadUrl(
+        storageKey,
+        normalizedContentType
+      );
+
+      return { uploadUrl, storageKey, expiresIn };
+    }
+  );
+
+  app.post(
+    '/api/homes/:id/revisions',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: { tags: ['Homes & Plans'], summary: 'Record an uploaded plan or redline revision for a home' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      const parsed = createHomePlanRevisionSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const d = parsed.data;
+
+      const expectedPrefix = `homes/${id}/plans/`;
+      if (!hasValidStorageKeyPrefix(d.storageKey, expectedPrefix)) {
+        return reply.status(400).send({
+          error: 'InvalidStorageKey',
+          message: `Storage key must start with "${expectedPrefix}" and contain no path traversal.`,
+        });
+      }
+
+      const normalizedContentType = normalizeMimeType(d.contentType);
+      if (!validateAllowedMimeType(normalizedContentType)) {
+        return reply.status(400).send({
+          error: 'UnsupportedMediaType',
+          message:
+            'Only PDF, PNG, JPEG, and WebP files are allowed (application/pdf, image/png, image/jpeg, image/webp).',
+        });
+      }
+
+      const maxPlanUploadMb = await getMaxPlanUploadMb();
+      try {
+        validateUploadSize(d.fileSizeBytes, maxPlanUploadMb);
+      } catch (err) {
+        return reply.status(413).send({
+          error: 'PayloadTooLarge',
+          message: err instanceof Error ? err.message : 'File exceeds maximum upload size.',
+        });
+      }
+
+      if (access.mode === 'demo') {
+        const created: DemoHomePlanRevision = {
+          id: `hpr-${crypto.randomUUID()}`,
+          homeId: id,
+          revisionLabel: d.revisionLabel.trim(),
+          fileType: d.fileType,
+          fileName: d.fileName.trim(),
+          contentType: normalizedContentType,
+          fileSizeBytes: d.fileSizeBytes,
+          storageKey: d.storageKey,
+          isRedline: d.isRedline,
+          notes: d.notes?.trim() || null,
+          uploadedBy: request.actor.userId ?? null,
+          uploadedAt: new Date().toISOString(),
+        };
+        demoStore.homePlanRevisions.unshift(created);
+        access.home.planRevision = created.revisionLabel;
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'HOME_PLAN_REVISION_UPLOADED',
+          entityType: 'home_plan_revision',
+          entityId: created.id,
+          homeId: id,
+          ipAddress: request.ip,
+          afterValues: {
+            revisionLabel: created.revisionLabel,
+            fileType: created.fileType,
+            fileName: created.fileName,
+            isRedline: created.isRedline,
+            storageKey: created.storageKey,
+          },
+        });
+
+        return reply.status(201).send({ revision: serializeRevision(created) });
+      }
+
+      const db = getDb();
+      const [inserted] = await db
+        .insert(homePlanRevisions)
+        .values({
+          homeId: id,
+          revisionLabel: d.revisionLabel.trim(),
+          fileType: d.fileType,
+          fileName: d.fileName.trim(),
+          contentType: normalizedContentType,
+          fileSizeBytes: d.fileSizeBytes,
+          storageKey: d.storageKey,
+          isRedline: d.isRedline,
+          notes: d.notes?.trim() || null,
+          uploadedBy: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+        })
+        .returning();
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'HOME_PLAN_REVISION_UPLOADED',
+        entityType: 'home_plan_revision',
+        entityId: inserted!.id,
+        homeId: id,
+        ipAddress: request.ip,
+        afterValues: {
+          revisionLabel: inserted!.revisionLabel,
+          fileType: inserted!.fileType,
+          fileName: inserted!.fileName,
+          isRedline: inserted!.isRedline,
+          storageKey: inserted!.storageKey,
+        },
+      });
+
+      return reply.status(201).send({ revision: serializeRevision(inserted!) });
+    }
+  );
+
+  app.get(
+    '/api/homes/:id/revisions/:revId/download',
+    { schema: { tags: ['Homes & Plans'], summary: 'Get expiring download URL for a home plan or redline revision' } },
+    async (request, reply) => {
+      const { id, revId } = request.params as { id: string; revId: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      let rev: DemoHomePlanRevision | typeof homePlanRevisions.$inferSelect | undefined;
+      if (access.mode === 'demo') {
+        rev = demoStore.homePlanRevisions.find((r) => r.id === revId && r.homeId === id);
+      } else {
+        if (!isValidUuid(revId)) {
+          return reply.status(404).send({ error: 'RevisionNotFound' });
+        }
+        const db = getDb();
+        const [row] = await db
+          .select()
+          .from(homePlanRevisions)
+          .where(and(eq(homePlanRevisions.id, revId), eq(homePlanRevisions.homeId, id)))
+          .limit(1);
+        rev = row;
+      }
+
+      if (!rev) {
+        return reply.status(404).send({ error: 'RevisionNotFound' });
+      }
+
+      if (!isSafeStorageKey(rev.storageKey)) {
+        return reply.status(400).send({ error: 'InvalidStorageKey' });
+      }
+
+      const { url, expiresIn } = await getPresignedDownloadUrl(rev.storageKey);
+
+      return {
+        downloadUrl: url,
+        fileName: rev.fileName,
+        contentType: rev.contentType,
+        expiresIn,
+      };
     }
   );
 }

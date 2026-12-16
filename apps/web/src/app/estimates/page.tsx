@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { ChevronDown, ChevronRight, Pencil, Printer, X } from 'lucide-react';
-import { canAccess, type PricingSource } from '@interstate/shared';
+import { COST_CODE_MAP, canAccess, type HomeTakeoffMetrics, type PricingSource } from '@interstate/shared';
 import { apiFetch, formatCurrencyExact } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
 import { useRole } from '@/lib/role-context';
@@ -14,6 +14,28 @@ interface HomeSummary {
   homeCode: string;
   subdivisionName: string;
   planName: string;
+  modelName?: string | null;
+  parcelNumber?: string | null;
+  zoning?: string | null;
+  lotAreaSqFt?: number | null;
+  lotPriceCents?: number | null;
+  porchSqFt?: number | null;
+  rearPorchSqFt?: number | null;
+  takeoffMetrics?: HomeTakeoffMetrics | null;
+}
+
+interface CompetingSubQuote {
+  quoteId?: string | null;
+  subId: string;
+  subName: string;
+  totalCents: number;
+  baseAmountCents?: number;
+  normalizedTotalCents?: number;
+  optionsCount?: number;
+  revisionNumber?: number;
+  quoteKind?: string;
+  attachmentCount?: number;
+  isPreferred: boolean;
 }
 
 interface EstimateLine {
@@ -27,16 +49,12 @@ interface EstimateLine {
   pricingSource: PricingSource;
   selectedSubId: string | null;
   selectedSubName: string | null;
+  baseBudgetCents?: number;
   unitPriceCents: number;
   extendedCents: number;
   isAllowanceOrFixed?: boolean;
   notes?: string;
-  competingSubQuotes: Array<{
-    subId: string;
-    subName: string;
-    totalCents: number;
-    isPreferred: boolean;
-  }>;
+  competingSubQuotes: CompetingSubQuote[];
 }
 
 interface EstimatePayload {
@@ -46,6 +64,7 @@ interface EstimatePayload {
     versionNumber: number;
     status: string;
     totalEstimatedCents: number;
+    totalBaseBudgetCents?: number;
     lines: EstimateLine[];
   };
 }
@@ -69,18 +88,61 @@ interface EditLineDraft {
   quantity: string;
   unit: string;
   pricingSource: PricingSource;
+  baseBudgetDollars: string;
   unitPriceDollars: string;
   fixedAmountDollars: string;
   notes: string;
 }
 
+const TAKEOFF_KPI_DEFS: Array<{ key: keyof HomeTakeoffMetrics; label: string; unit: string }> = [
+  { key: 'plumbingFixtures', label: 'Plumbing Fixtures', unit: 'EA' },
+  { key: 'carpetSqFt', label: 'Carpet', unit: 'sq ft' },
+  { key: 'lvpSqFt', label: 'LVP', unit: 'sq ft' },
+  { key: 'floorTileSqFt', label: 'Floor Tile', unit: 'sq ft' },
+  { key: 'kitchenCtopSqFt', label: 'Kitchen C-Top', unit: 'sq ft' },
+  { key: 'kitchenSplashSqFt', label: 'Kitchen Splash', unit: 'sq ft' },
+  { key: 'bathCtopSqFt', label: 'Bath C-Top', unit: 'sq ft' },
+  { key: 'bathSplashSqFt', label: 'Bath Splash', unit: 'sq ft' },
+  { key: 'concreteFlatworkSqFt', label: 'Concrete Flatwork', unit: 'sq ft' },
+  { key: 'wallTileLf', label: 'Wall Tile', unit: 'LF' },
+  { key: 'exteriorStoneSqFt', label: 'Exterior Stone', unit: 'sq ft' },
+  { key: 'exteriorLf', label: 'Exterior', unit: 'LF' },
+  { key: 'cabinetCount', label: 'Cabinets', unit: 'EA' },
+];
+
 function isLineActive(line: EstimateLine): boolean {
   return (
     line.extendedCents > 0 ||
+    (line.baseBudgetCents ?? 0) > 0 ||
     line.quantity > 0 ||
     line.competingSubQuotes.length > 0 ||
     Boolean(line.selectedSubId)
   );
+}
+
+function renderQuoteBadgeLine(q: CompetingSubQuote): string {
+  const norm = q.normalizedTotalCents ?? q.totalCents;
+  const parts: string[] = [];
+  if (q.baseAmountCents !== undefined) {
+    parts.push(
+      q.baseAmountCents !== norm
+        ? `Base ${formatCurrencyExact(q.baseAmountCents)} → Norm ${formatCurrencyExact(norm)}`
+        : `Base ${formatCurrencyExact(q.baseAmountCents)}`
+    );
+  }
+  if ((q.optionsCount ?? 0) > 0) {
+    parts.push(`${q.optionsCount} opt`);
+  }
+  if (q.revisionNumber !== undefined) {
+    parts.push(q.quoteKind === 'supplemental_extra' ? `Extra R${q.revisionNumber}` : `Rev ${q.revisionNumber}`);
+  }
+  if ((q.attachmentCount ?? 0) > 0) {
+    parts.push(`${q.attachmentCount} file${q.attachmentCount === 1 ? '' : 's'}`);
+  }
+  if (q.isPreferred) {
+    parts.push('Pref');
+  }
+  return parts.join(' · ');
 }
 
 export default function EstimatesPage() {
@@ -89,6 +151,7 @@ export default function EstimatesPage() {
   const canBuild = canAccess(role, 'estimates:build');
   const canExportHomeowner = canAccess(role, 'estimates:export_homeowner');
   const canIntake = canAccess(role, 'plans:intake');
+  const canSeeInternal = canAccess(role, 'financials:view_internal');
 
   const [homes, setHomes] = useState<HomeSummary[]>([]);
   const [loadingHomes, setLoadingHomes] = useState(!isSubcontractor);
@@ -103,9 +166,14 @@ export default function EstimatesPage() {
   const [busyCostCode, setBusyCostCode] = useState<string | null>(null);
   const [homeownerPreview, setHomeownerPreview] = useState<HomeownerProjection | null>(null);
   const [showHomeownerPdf, setShowHomeownerPdf] = useState(false);
+  const [showTakeoffDrivers, setShowTakeoffDrivers] = useState(true);
   const [activeOnly, setActiveOnly] = useState(false);
   const [selectedClassification, setSelectedClassification] = useState<string>('all');
   const [collapsedCodes, setCollapsedCodes] = useState<Record<string, boolean>>({});
+
+  // Inline Base Budget quick edit state
+  const [inlineBaseCode, setInlineBaseCode] = useState<string | null>(null);
+  const [inlineBaseDollars, setInlineBaseDollars] = useState<string>('');
 
   // Line editor modal state
   const [editDraft, setEditDraft] = useState<EditLineDraft | null>(null);
@@ -262,33 +330,41 @@ export default function EstimatesPage() {
   };
 
   const handleSelectCompetingSub = async (
-    costCode: string,
+    line: EstimateLine,
     subId: string,
     subName: string,
     totalCents: number
   ) => {
     if (!homeId || !canBuild) return;
-    setBusyCostCode(costCode);
+    setBusyCostCode(line.costCode);
     setActionBanner(null);
+    const ccDef = COST_CODE_MAP.get(line.costCode);
+    const resolvedPricingSource: PricingSource =
+      line.pricingSource === 'supplier' ||
+      (ccDef?.pricingSources[0] === 'supplier' && !ccDef.pricingSources.includes('sub'))
+        ? 'supplier'
+        : 'sub';
     try {
-      await apiFetch(`/api/estimates/${homeId}/lines/${costCode}`, {
+      await apiFetch(`/api/estimates/${homeId}/lines/${line.costCode}`, {
         method: 'PATCH',
         role,
         subCompanyId,
         body: JSON.stringify({
           selectedSubId: subId,
+          pricingSource: resolvedPricingSource,
+          isAllowanceOrFixed: false,
           fixedAmountCents: totalCents,
         }),
       });
       setActionBanner({
         type: 'ok',
-        text: `Updated code ${costCode} to ${subName} (${formatCurrencyExact(totalCents)}).`,
+        text: `Updated code ${line.costCode} to ${subName} (${formatCurrencyExact(totalCents)}).`,
       });
       await loadEstimate(homeId);
     } catch (err: unknown) {
       setActionBanner({
         type: 'err',
-        text: err instanceof Error ? err.message : `Failed to update cost code ${costCode}.`,
+        text: err instanceof Error ? err.message : `Failed to update cost code ${line.costCode}.`,
       });
     } finally {
       setBusyCostCode(null);
@@ -308,10 +384,44 @@ export default function EstimatesPage() {
       quantity: String(line.quantity),
       unit: line.unit || 'LS',
       pricingSource: line.pricingSource,
+      baseBudgetDollars: ((line.baseBudgetCents ?? 0) / 100).toFixed(2),
       unitPriceDollars: (line.unitPriceCents / 100).toFixed(2),
       fixedAmountDollars: isFixedMode ? (line.extendedCents / 100).toFixed(2) : '',
       notes: line.notes ?? '',
     });
+  };
+
+  const handleSaveInlineBaseBudget = async (costCode: string) => {
+    if (!homeId || !canBuild) return;
+    const val = Number(inlineBaseDollars);
+    if (!Number.isFinite(val) || val < 0) {
+      setActionBanner({ type: 'err', text: 'Base budget must be a non-negative dollar amount.' });
+      return;
+    }
+    const baseBudgetCents = Math.round(val * 100);
+    setBusyCostCode(costCode);
+    setActionBanner(null);
+    try {
+      await apiFetch(`/api/estimates/${homeId}/lines/${costCode}`, {
+        method: 'PATCH',
+        role,
+        subCompanyId,
+        body: JSON.stringify({ baseBudgetCents }),
+      });
+      setInlineBaseCode(null);
+      setActionBanner({
+        type: 'ok',
+        text: `Updated code ${costCode} base budget to ${formatCurrencyExact(baseBudgetCents)}.`,
+      });
+      await loadEstimate(homeId);
+    } catch (err: unknown) {
+      setActionBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : `Failed to update base budget for ${costCode}.`,
+      });
+    } finally {
+      setBusyCostCode(null);
+    }
   };
 
   const handleSaveEditLine = async (e: React.FormEvent) => {
@@ -320,11 +430,19 @@ export default function EstimatesPage() {
 
     const quantityNum = Number(editDraft.quantity);
     const unitPriceNum = Number(editDraft.unitPriceDollars);
-    const hasFixed = editDraft.fixedAmountDollars.trim() !== '';
+    const hasBaseBudget = editDraft.baseBudgetDollars.trim() !== '';
+    const baseBudgetNum = hasBaseBudget ? Number(editDraft.baseBudgetDollars) : NaN;
+    const isFixedOrAllowance =
+      editDraft.pricingSource === 'fixed' || editDraft.pricingSource === 'allowance';
+    const hasFixed = isFixedOrAllowance && editDraft.fixedAmountDollars.trim() !== '';
     const fixedNum = hasFixed ? Number(editDraft.fixedAmountDollars) : NaN;
 
     if (!Number.isFinite(quantityNum) || quantityNum < 0) {
       setEditError('Quantity must be a non-negative number.');
+      return;
+    }
+    if (hasBaseBudget && (!Number.isFinite(baseBudgetNum) || baseBudgetNum < 0)) {
+      setEditError('Base budget must be a non-negative dollar amount.');
       return;
     }
     if (!hasFixed && (!Number.isFinite(unitPriceNum) || unitPriceNum < 0)) {
@@ -345,11 +463,12 @@ export default function EstimatesPage() {
         unit: editDraft.unit.trim() || 'LS',
         pricingSource: editDraft.pricingSource,
         notes: editDraft.notes,
-        isAllowanceOrFixed:
-          editDraft.pricingSource === 'fixed' ||
-          editDraft.pricingSource === 'allowance' ||
-          hasFixed,
+        isAllowanceOrFixed: isFixedOrAllowance,
       };
+
+      if (hasBaseBudget) {
+        payload.baseBudgetCents = Math.round(baseBudgetNum * 100);
+      }
 
       if (hasFixed) {
         payload.fixedAmountCents = Math.round(fixedNum * 100);
@@ -408,6 +527,11 @@ export default function EstimatesPage() {
   const totalLineCount = data?.estimate.lines.length ?? 0;
   const totalActiveCount = useMemo(
     () => (data?.estimate.lines ?? []).filter(isLineActive).length,
+    [data]
+  );
+
+  const totalBaseBudgetCents = useMemo(
+    () => (data?.estimate.lines ?? []).reduce((sum, l) => sum + (l.baseBudgetCents ?? 0), 0),
     [data]
   );
 
@@ -642,25 +766,28 @@ export default function EstimatesPage() {
           </div>
 
           <div className="bg-white border border-[#E3E3DE] rounded-lg p-4 sm:p-8 shadow-sm space-y-5 sm:space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-[#E3E3DE] pb-5">
-              <div className="min-w-0">
-                <InterstateLogo variant="light" />
-                <div className="text-xs text-[#5F5F5A] mt-2 break-words">
-                  52 S 850 W, Suite 202A, Hurricane, UT 84737 · 435-635-2944 · myinterstatehome.com
-                </div>
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b-2 border-[#111111] pb-5">
+              <div className="min-w-0 pt-1">
+                <InterstateLogo variant="light" width={180} />
               </div>
-              <div className="sm:text-right">
-                <div className="text-xs font-display uppercase tracking-wider text-[#8A5A00] font-bold">
-                  Homeowner Estimate
-                </div>
-                <div className="text-lg font-display font-bold text-[#111111] mt-0.5">
-                  {homeownerPreview.homeCode} — {homeownerPreview.planName}
-                </div>
-                <div className="text-xs text-[#5F5F5A]">{homeownerPreview.subdivisionName}</div>
+              <div className="sm:text-right text-xs text-[#5F5F5A] leading-relaxed">
+                <div>52 S 850 W, Suite 202A, Hurricane, UT 84737</div>
+                <div>435-635-2944 · myinterstatehome.com</div>
               </div>
             </div>
 
-            <div className="bg-[#F4F4F1] rounded px-3.5 sm:px-4 py-2.5 text-xs text-[#3B3B38]">
+            <div>
+              <div className="font-display text-[11px] font-bold uppercase tracking-[0.18em] text-[#8A5A00]">
+                HOMEOWNER ESTIMATE SUMMARY
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-extrabold tracking-[-0.02em] text-[#111111] mt-1.5">
+                {homeownerPreview.homeCode} · {homeownerPreview.planName}
+              </h2>
+              <div className="text-sm text-[#3B3B38] mt-1">{homeownerPreview.subdivisionName}</div>
+              <div className="w-[46px] h-1 bg-[#FCAE1A] mt-3" />
+            </div>
+
+            <div className="bg-[#F4F4F1] border-l-4 border-[#FCAE1A] rounded-r px-3.5 sm:px-4 py-2.5 text-xs text-[#3B3B38]">
               Rule 10 Verified: Vendor names, unit costs, land (00L), real estate fees (88), fixed
               overhead (92), profit (93), and margin are stripped from this view.
             </div>
@@ -700,10 +827,113 @@ export default function EstimatesPage() {
                 {formatCurrencyExact(homeownerPreview.grandTotalCents)}
               </span>
             </div>
+
+            <div className="border-t border-[#E3E3DE] pt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[11px] text-[#5F5F5A]">
+              <div className="flex items-center gap-3">
+                <img
+                  src="/brand/equal-housing-black.png"
+                  alt="Equal Housing Opportunity"
+                  className="h-8 w-auto shrink-0"
+                />
+                <div>
+                  <div className="font-semibold text-[#3B3B38]">
+                    Interstate Homes · myinterstatehome.com
+                  </div>
+                  <div>Prices and availability subject to change.</div>
+                </div>
+              </div>
+              <div className="sm:text-right shrink-0">
+                As of {new Date().toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
+              </div>
+            </div>
           </div>
         </div>
       ) : (
         <div className="space-y-4">
+          {/* Collapsible Plan Takeoff Drivers (13 KPIs) Summary Bar */}
+          <div className="bg-white border border-[#E3E3DE] rounded-lg overflow-hidden">
+            <div className="px-3.5 sm:px-4 py-2.5 bg-[#F4F4F1] border-b border-[#E3E3DE] flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-expanded={showTakeoffDrivers}
+                onClick={() => setShowTakeoffDrivers((v) => !v)}
+                className="flex items-center gap-2 text-left text-xs font-display font-bold text-[#111111] cursor-pointer"
+              >
+                {showTakeoffDrivers ? (
+                  <ChevronDown className="w-4 h-4 text-[#8A5A00]" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[#8A5A00]" aria-hidden="true" />
+                )}
+                <span>Plan Takeoff Drivers (13 KPIs)</span>
+                <span className="font-normal text-[#5F5F5A]">
+                  · Model: <strong className="text-[#111111]">{data.home.modelName || data.home.planName}</strong>
+                </span>
+                {canSeeInternal && data.home.lotPriceCents != null ? (
+                  <span className="px-2 py-0.5 rounded bg-[#FEF3C7] text-[#8A5A00] text-[10px] font-semibold tabular-nums">
+                    Lot Price: {formatCurrencyExact(data.home.lotPriceCents)}
+                  </span>
+                ) : null}
+              </button>
+              <Link
+                href="/homes"
+                className="text-[11px] font-display font-semibold text-[#8A5A00] hover:text-[#111111] underline"
+              >
+                Edit Takeoff in Homes →
+              </Link>
+            </div>
+            {showTakeoffDrivers ? (
+              <div className="p-3.5 sm:p-4 space-y-2.5">
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#5F5F5A]">
+                  {data.home.parcelNumber ? (
+                    <span>
+                      Parcel: <strong className="text-[#111111]">{data.home.parcelNumber}</strong>
+                    </span>
+                  ) : null}
+                  {data.home.zoning ? (
+                    <span>
+                      Zoning: <strong className="text-[#111111]">{data.home.zoning}</strong>
+                    </span>
+                  ) : null}
+                  {data.home.lotAreaSqFt != null ? (
+                    <span>
+                      Lot Area: <strong className="text-[#111111] tabular-nums">{data.home.lotAreaSqFt.toLocaleString()} sq ft</strong>
+                    </span>
+                  ) : null}
+                  {data.home.porchSqFt != null ? (
+                    <span>
+                      Porch: <strong className="text-[#111111] tabular-nums">{data.home.porchSqFt.toLocaleString()} sq ft</strong>
+                    </span>
+                  ) : null}
+                  {data.home.rearPorchSqFt != null ? (
+                    <span>
+                      Rear Porch: <strong className="text-[#111111] tabular-nums">{data.home.rearPorchSqFt.toLocaleString()} sq ft</strong>
+                    </span>
+                  ) : null}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                  {TAKEOFF_KPI_DEFS.map((kpi) => {
+                    const rawVal = data.home.takeoffMetrics?.[kpi.key];
+                    return (
+                      <div
+                        key={kpi.key}
+                        className="bg-[#F4F4F1]/70 border border-[#E3E3DE] rounded px-2.5 py-1.5"
+                      >
+                        <div className="text-[10px] font-display uppercase text-[#5F5F5A] truncate">
+                          {kpi.label}
+                        </div>
+                        <div className="text-xs font-semibold text-[#111111] tabular-nums mt-0.5">
+                          {rawVal !== undefined && rawVal !== null
+                            ? `${rawVal.toLocaleString()} ${kpi.unit}`
+                            : '—'}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
           {/* Estimate Summary & Filter Bar */}
           <div className="bg-white border border-[#E3E3DE] rounded-lg p-3.5 sm:px-4 sm:py-3 space-y-3">
             <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2">
@@ -712,8 +942,13 @@ export default function EstimatesPage() {
                 {data.home.subdivisionName} · {data.home.planName} · Estimate v
                 {data.estimate.versionNumber} ({data.estimate.status})
               </div>
-              <div className="text-sm font-display font-bold text-[#111111] tabular-nums">
-                Total Estimate: {formatCurrencyExact(data.estimate.totalEstimatedCents)}
+              <div className="flex flex-wrap items-center gap-4 text-sm font-display font-bold text-[#111111] tabular-nums">
+                <span className="text-xs font-semibold text-[#5F5F5A]">
+                  Base Budget: <strong className="text-[#111111]">{formatCurrencyExact(totalBaseBudgetCents)}</strong>
+                </span>
+                <span>
+                  Est. Final Cost: {formatCurrencyExact(data.estimate.totalEstimatedCents)}
+                </span>
               </div>
             </div>
 
@@ -846,8 +1081,13 @@ export default function EstimatesPage() {
                                   {line.costCodeName}
                                 </span>
                               </div>
-                              <div className="shrink-0 text-xs font-display font-bold tabular-nums text-[#111111]">
-                                {formatCurrencyExact(line.extendedCents)}
+                              <div className="shrink-0 text-right">
+                                <div className="text-xs font-display font-bold tabular-nums text-[#111111]">
+                                  {formatCurrencyExact(line.extendedCents)}
+                                </div>
+                                <div className="text-[10px] text-[#5F5F5A] tabular-nums">
+                                  Base: {formatCurrencyExact(line.baseBudgetCents ?? 0)}
+                                </div>
                               </div>
                             </div>
 
@@ -874,54 +1114,79 @@ export default function EstimatesPage() {
                               </div>
                             ) : null}
 
-                            {line.competingSubQuotes.length > 1 ? (
+                            {line.competingSubQuotes.length >= 1 ? (
                               <div className="flex flex-col gap-2 pt-1">
                                 <div className="text-[10px] font-display uppercase tracking-wider text-[#5F5F5A]">
-                                  {canBuild ? 'Select competing sub quote' : 'Competing sub quotes'}
+                                  {line.competingSubQuotes.length > 1
+                                    ? canBuild
+                                      ? 'Select competing sub quote'
+                                      : 'Competing sub quotes'
+                                    : 'Linked quote'}
                                 </div>
                                 {line.competingSubQuotes.map((q) => {
                                   const selected = line.selectedSubId === q.subId;
+                                  const normTotal = q.normalizedTotalCents ?? q.totalCents;
+                                  const badges = renderQuoteBadgeLine(q);
+                                  const key = q.quoteId ?? `${q.subId}-${q.revisionNumber ?? 1}`;
                                   return canBuild ? (
                                     <button
-                                      key={q.subId}
+                                      key={key}
                                       type="button"
                                       disabled={busyCostCode === line.costCode}
                                       onClick={() =>
                                         void handleSelectCompetingSub(
-                                          line.costCode,
+                                          line,
                                           q.subId,
                                           q.subName,
-                                          q.totalCents
+                                          normTotal
                                         )
                                       }
-                                      className={`w-full min-h-[44px] flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-xs text-left disabled:opacity-60 transition-colors ${
+                                      className={`w-full min-h-[44px] flex flex-col gap-0.5 px-3 py-2 rounded-md border text-xs text-left disabled:opacity-60 transition-colors ${
                                         selected
                                           ? 'bg-[#111111] text-white border-[#111111] font-semibold'
                                           : 'bg-white text-[#111111] border-[#E3E3DE] hover:border-[#FCAE1A]'
                                       }`}
                                     >
-                                      <span className="min-w-0 truncate">{q.subName}</span>
-                                      <span
-                                        className={`shrink-0 tabular-nums font-semibold ${
-                                          selected ? 'text-[#FCAE1A]' : 'text-[#111111]'
-                                        }`}
-                                      >
-                                        {formatCurrencyExact(q.totalCents)}
-                                      </span>
+                                      <div className="w-full flex items-center justify-between gap-2">
+                                        <span className="min-w-0 truncate">{q.subName}</span>
+                                        <span
+                                          className={`shrink-0 tabular-nums font-semibold ${
+                                            selected ? 'text-[#FCAE1A]' : 'text-[#111111]'
+                                          }`}
+                                        >
+                                          {formatCurrencyExact(normTotal)}
+                                        </span>
+                                      </div>
+                                      {badges ? (
+                                        <div
+                                          className={`text-[10px] font-normal ${
+                                            selected ? 'text-[#E3E3DE]' : 'text-[#5F5F5A]'
+                                          }`}
+                                        >
+                                          {badges}
+                                        </div>
+                                      ) : null}
                                     </button>
                                   ) : (
                                     <div
-                                      key={q.subId}
-                                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-xs ${
+                                      key={key}
+                                      className={`w-full flex flex-col gap-0.5 px-3 py-2 rounded-md border text-xs ${
                                         selected
                                           ? 'bg-[#F4F4F1] text-[#111111] border-[#111111] font-semibold'
                                           : 'bg-white text-[#5F5F5A] border-[#E3E3DE]'
                                       }`}
                                     >
-                                      <span className="min-w-0 truncate">{q.subName}</span>
-                                      <span className="shrink-0 tabular-nums">
-                                        {formatCurrencyExact(q.totalCents)}
-                                      </span>
+                                      <div className="w-full flex items-center justify-between gap-2">
+                                        <span className="min-w-0 truncate">{q.subName}</span>
+                                        <span className="shrink-0 tabular-nums">
+                                          {formatCurrencyExact(normTotal)}
+                                        </span>
+                                      </div>
+                                      {badges ? (
+                                        <div className="text-[10px] font-normal text-[#5F5F5A]">
+                                          {badges}
+                                        </div>
+                                      ) : null}
                                     </div>
                                   );
                                 })}
@@ -947,70 +1212,93 @@ export default function EstimatesPage() {
                         <table className="w-full text-left border-collapse text-xs">
                           <thead>
                             <tr className="border-b border-[#E3E3DE] bg-[#F4F4F1] text-[10px] font-display uppercase text-[#5F5F5A]">
-                              <th className="py-2 px-3 w-16">Code</th>
-                              <th className="py-2 px-3">Line Item</th>
-                              <th className="py-2 px-3">Source</th>
-                              <th className="py-2 px-3">Selected Sub / Side-by-Side</th>
-                              <th className="py-2 px-3 text-right">Qty / Unit</th>
-                              <th className="py-2 px-3 text-right">Extended</th>
-                              {canBuild ? <th className="py-2 px-3 text-right">Edit</th> : null}
+                              <th className="py-2 px-2 w-12">Code</th>
+                              <th className="py-2 px-2">Line Item</th>
+                              <th className="py-2 px-2">Selected Sub / Side-by-Side</th>
+                              <th className="py-2 px-2 text-right">Qty / Unit</th>
+                              <th className="py-2 px-2 text-right">Base Budget</th>
+                              <th className="py-2 px-2 text-right">Est. Final</th>
+                              {canBuild ? <th className="py-2 px-2 text-right">Edit</th> : null}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#E3E3DE]">
                             {cls.visibleLines.map((line) => (
                               <tr key={line.costCode} className="hover:bg-[#F4F4F1]/40">
-                                <td className="py-2 px-3 font-mono font-semibold text-[#111111]">
+                                <td className="py-2 px-2 font-mono font-semibold text-[#111111]">
                                   {line.costCode}
                                 </td>
-                                <td className="py-2 px-3 font-medium text-[#111111]">
-                                  <div>{line.costCodeName}</div>
+                                <td className="py-2 px-2 font-medium text-[#111111] min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span>{line.costCodeName}</span>
+                                    <span className="px-1.5 py-0.5 rounded bg-[#F4F4F1] text-[#3B3B38] text-[9px] font-semibold uppercase">
+                                      {line.pricingSource}
+                                    </span>
+                                  </div>
                                   {line.notes ? (
-                                    <div className="text-[11px] font-normal text-[#5F5F5A]">
+                                    <div className="text-[11px] font-normal text-[#5F5F5A] break-words">
                                       {line.notes}
                                     </div>
                                   ) : null}
                                 </td>
-                                <td className="py-2 px-3">
-                                  <span className="px-2 py-0.5 rounded bg-[#F4F4F1] text-[#3B3B38] text-[10px] font-semibold uppercase">
-                                    {line.pricingSource}
-                                  </span>
-                                </td>
-                                <td className="py-2 px-3">
-                                  {line.competingSubQuotes.length > 1 ? (
+                                <td className="py-2 px-2 min-w-0">
+                                  {line.competingSubQuotes.length >= 1 ? (
                                     <div className="flex flex-wrap gap-1.5">
                                       {line.competingSubQuotes.map((q) => {
                                         const selected = line.selectedSubId === q.subId;
+                                        const normTotal = q.normalizedTotalCents ?? q.totalCents;
+                                        const badges = renderQuoteBadgeLine(q);
+                                        const key = q.quoteId ?? `${q.subId}-${q.revisionNumber ?? 1}`;
                                         return canBuild ? (
                                           <button
-                                            key={q.subId}
+                                            key={key}
                                             type="button"
                                             disabled={busyCostCode === line.costCode}
                                             onClick={() =>
                                               void handleSelectCompetingSub(
-                                                line.costCode,
+                                                line,
                                                 q.subId,
                                                 q.subName,
-                                                q.totalCents
+                                                normTotal
                                               )
                                             }
-                                            className={`px-2.5 py-1 rounded border text-[11px] disabled:opacity-60 transition-colors ${
+                                            title={`${q.subName} (${formatCurrencyExact(normTotal)})`}
+                                            className={`max-w-[180px] px-2 py-1 rounded border text-left text-[11px] disabled:opacity-60 transition-colors ${
                                               selected
                                                 ? 'bg-[#111111] text-white border-[#111111]'
                                                 : 'bg-white border-[#E3E3DE] hover:border-[#FCAE1A]'
                                             }`}
                                           >
-                                            {q.subName} ({formatCurrencyExact(q.totalCents)})
+                                            <div className="font-semibold truncate">
+                                              {q.subName} ({formatCurrencyExact(normTotal)})
+                                            </div>
+                                            {badges ? (
+                                              <div
+                                                className={`text-[10px] truncate ${
+                                                  selected ? 'text-[#FCAE1A]' : 'text-[#5F5F5A]'
+                                                }`}
+                                              >
+                                                {badges}
+                                              </div>
+                                            ) : null}
                                           </button>
                                         ) : (
                                           <span
-                                            key={q.subId}
-                                            className={`px-2.5 py-1 rounded border text-[11px] ${
+                                            key={key}
+                                            title={`${q.subName} (${formatCurrencyExact(normTotal)})`}
+                                            className={`max-w-[180px] px-2 py-1 rounded border text-[11px] ${
                                               selected
                                                 ? 'bg-[#F4F4F1] text-[#111111] border-[#111111] font-semibold'
                                                 : 'bg-white text-[#5F5F5A] border-[#E3E3DE]'
                                             }`}
                                           >
-                                            {q.subName} ({formatCurrencyExact(q.totalCents)})
+                                            <div className="truncate">
+                                              {q.subName} ({formatCurrencyExact(normTotal)})
+                                            </div>
+                                            {badges ? (
+                                              <div className="text-[10px] text-[#5F5F5A] truncate">
+                                                {badges}
+                                              </div>
+                                            ) : null}
                                           </span>
                                         );
                                       })}
@@ -1024,18 +1312,73 @@ export default function EstimatesPage() {
                                     </span>
                                   )}
                                 </td>
-                                <td className="py-2 px-3 text-right tabular-nums text-[#3B3B38] whitespace-nowrap">
+                                <td className="py-2 px-2 text-right tabular-nums text-[#3B3B38] whitespace-nowrap">
                                   {line.quantity.toLocaleString()} {line.unit}
                                 </td>
-                                <td className="py-2 px-3 text-right tabular-nums font-semibold text-[#111111] whitespace-nowrap">
+                                <td className="py-2 px-2 text-right tabular-nums whitespace-nowrap">
+                                  {canBuild && inlineBaseCode === line.costCode ? (
+                                    <div className="inline-flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step="0.01"
+                                        aria-label={`Base budget for ${line.costCode}`}
+                                        value={inlineBaseDollars}
+                                        onChange={(e) => setInlineBaseDollars(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            void handleSaveInlineBaseBudget(line.costCode);
+                                          } else if (e.key === 'Escape') {
+                                            setInlineBaseCode(null);
+                                          }
+                                        }}
+                                        className="w-20 border border-[#111111] rounded px-1.5 py-0.5 text-right text-xs tabular-nums"
+                                        autoFocus
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={busyCostCode === line.costCode}
+                                        onClick={() => void handleSaveInlineBaseBudget(line.costCode)}
+                                        className="px-1.5 py-0.5 rounded bg-[#111111] text-white text-[10px] font-semibold"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setInlineBaseCode(null)}
+                                        className="px-1 py-0.5 text-[10px] text-[#5F5F5A]"
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                  ) : canBuild ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setInlineBaseCode(line.costCode);
+                                        setInlineBaseDollars(((line.baseBudgetCents ?? 0) / 100).toFixed(2));
+                                      }}
+                                      title="Click to edit Base Budget"
+                                      className="text-[#3B3B38] hover:text-[#111111] underline decoration-dotted underline-offset-2 cursor-pointer"
+                                    >
+                                      {formatCurrencyExact(line.baseBudgetCents ?? 0)}
+                                    </button>
+                                  ) : (
+                                    <span className="text-[#3B3B38]">
+                                      {formatCurrencyExact(line.baseBudgetCents ?? 0)}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2 text-right tabular-nums font-semibold text-[#111111] whitespace-nowrap">
                                   {formatCurrencyExact(line.extendedCents)}
                                 </td>
                                 {canBuild ? (
-                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                  <td className="py-2 px-2 text-right whitespace-nowrap">
                                     <button
                                       type="button"
                                       onClick={() => openEditLine(line)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111] transition-colors"
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#E3E3DE] bg-white text-[11px] font-display font-semibold text-[#111111] hover:border-[#111111] transition-colors"
                                     >
                                       <Pencil className="w-3 h-3" aria-hidden="true" />
                                       Edit
@@ -1117,12 +1460,17 @@ export default function EstimatesPage() {
                   </label>
                   <select
                     value={editDraft.pricingSource}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextSource = e.target.value as PricingSource;
                       setEditDraft({
                         ...editDraft,
-                        pricingSource: e.target.value as PricingSource,
-                      })
-                    }
+                        pricingSource: nextSource,
+                        fixedAmountDollars:
+                          nextSource === 'fixed' || nextSource === 'allowance'
+                            ? editDraft.fixedAmountDollars
+                            : '',
+                      });
+                    }}
                     className="w-full min-h-[44px] border border-[#E3E3DE] bg-white rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
                   >
                     <option value="sub">Subcontractor</option>
@@ -1176,21 +1524,39 @@ export default function EstimatesPage() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-[#111111] mb-1">
-                  Fixed / Allowance Lump Sum ($) <span className="font-normal text-[#5F5F5A]">(optional — overrides Qty × Unit Price)</span>
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  step="0.01"
-                  placeholder="Leave blank to calculate Qty × Unit Price"
-                  value={editDraft.fixedAmountDollars}
-                  onChange={(e) =>
-                    setEditDraft({ ...editDraft, fixedAmountDollars: e.target.value })
-                  }
-                  className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-[#111111] mb-1">
+                    Fixed / Allowance Lump Sum ($) <span className="font-normal text-[#5F5F5A]">(optional)</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    placeholder="Overrides Qty × Unit Price"
+                    value={editDraft.fixedAmountDollars}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, fixedAmountDollars: e.target.value })
+                    }
+                    className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#111111] mb-1">
+                    Base Budget ($) <span className="font-normal text-[#5F5F5A]">(LK 25 baseline)</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    placeholder="0.00"
+                    value={editDraft.baseBudgetDollars}
+                    onChange={(e) =>
+                      setEditDraft({ ...editDraft, baseBudgetDollars: e.target.value })
+                    }
+                    className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
+                  />
+                </div>
               </div>
 
               <div>

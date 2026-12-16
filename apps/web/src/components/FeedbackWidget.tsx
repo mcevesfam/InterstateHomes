@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   Camera,
@@ -87,47 +87,58 @@ export function FeedbackWidget() {
     });
   }, []);
 
-  const refreshSummary = async () => {
-    try {
-      const res = await apiFetch<{ myUpdatesCount: number }>('/api/feedback/summary', {
-        role,
-        subCompanyId,
-      });
-      setUpdatesBadge(res.myUpdatesCount ?? 0);
-    } catch {
-      // Background badge refresh should not block navigation
-    }
-  };
-
-  const loadMyRequests = async () => {
-    setLoadingRequests(true);
-    setRequestsError(null);
-    try {
-      const res = await apiFetch<{ items: FeedbackItemReporterDTO[] }>('/api/feedback', {
-        role,
-        subCompanyId,
-      });
-      setMyRequests(res.items);
-    } catch (err) {
-      setRequestsError(
-        err instanceof Error ? err.message : 'Unable to load your submitted requests.'
-      );
-    } finally {
-      setLoadingRequests(false);
-    }
-  };
+  const loadMyRequests = useCallback(
+    async (isCancelled?: () => boolean) => {
+      setLoadingRequests(true);
+      setRequestsError(null);
+      try {
+        const res = await apiFetch<{ items: FeedbackItemReporterDTO[] }>('/api/feedback', {
+          role,
+          subCompanyId,
+        });
+        if (!isCancelled?.()) {
+          setMyRequests(res.items);
+        }
+      } catch (err) {
+        if (!isCancelled?.()) {
+          setRequestsError(
+            err instanceof Error ? err.message : 'Unable to load your submitted requests.'
+          );
+        }
+      } finally {
+        if (!isCancelled?.()) {
+          setLoadingRequests(false);
+        }
+      }
+    },
+    [role, subCompanyId]
+  );
 
   useEffect(() => {
+    let cancelled = false;
+    const refreshSummary = async () => {
+      try {
+        const res = await apiFetch<{ myUpdatesCount: number }>('/api/feedback/summary', {
+          role,
+          subCompanyId,
+        });
+        if (!cancelled) {
+          setUpdatesBadge(res.myUpdatesCount ?? 0);
+        }
+      } catch {
+        // Background badge refresh should not block navigation
+      }
+    };
     void refreshSummary();
     const onUpdated = () => {
       void refreshSummary();
-      if (open && activeTab === 'requests') {
-        void loadMyRequests();
-      }
     };
     window.addEventListener('interstate:feedback-updated', onUpdated);
-    return () => window.removeEventListener('interstate:feedback-updated', onUpdated);
-  }, [role, subCompanyId, open, activeTab]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('interstate:feedback-updated', onUpdated);
+    };
+  }, [role, subCompanyId]);
 
   useEffect(() => {
     const onOpenEvent = (event: Event) => {
@@ -144,10 +155,18 @@ export function FeedbackWidget() {
   }, []);
 
   useEffect(() => {
-    if (open && activeTab === 'requests') {
-      void loadMyRequests();
-    }
-  }, [open, activeTab, role, subCompanyId]);
+    if (!open || activeTab !== 'requests') return;
+    let cancelled = false;
+    void loadMyRequests(() => cancelled);
+    const onUpdated = () => {
+      void loadMyRequests(() => cancelled);
+    };
+    window.addEventListener('interstate:feedback-updated', onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('interstate:feedback-updated', onUpdated);
+    };
+  }, [open, activeTab, loadMyRequests]);
 
   useEffect(() => {
     if (chatScrollRef.current) {
@@ -364,7 +383,7 @@ export function FeedbackWidget() {
   return (
     <div data-feedback-widget="true" data-print-hide="true">
       {!open ? (
-        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] right-3 md:bottom-4 md:right-4 z-50">
+        <div className="hidden md:block fixed bottom-4 right-4 z-50">
           <button
             type="button"
             onClick={() => setOpen(true)}
@@ -396,7 +415,7 @@ export function FeedbackWidget() {
           className="fixed inset-0 sm:inset-auto sm:bottom-4 sm:right-4 z-50 w-full sm:w-[410px] h-[100dvh] sm:h-[min(640px,calc(100dvh-2rem))] rounded-none sm:rounded-xl bg-white border-0 sm:border sm:border-[#E3E3DE] shadow-2xl flex flex-col overflow-hidden"
         >
           {/* Header */}
-          <div className="bg-[#111111] text-white px-4 py-3 flex items-center justify-between shrink-0">
+          <div className="bg-[#111111] text-white px-4 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top))] sm:pt-3 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-7 h-7 rounded-md bg-[#FCAE1A] text-[#111111] flex items-center justify-center shrink-0">
                 <Sparkles className="w-4 h-4" />

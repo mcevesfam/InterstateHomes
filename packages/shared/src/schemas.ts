@@ -13,6 +13,23 @@ export const costCodeTextSchema = z
     message: 'Cost code must be a valid Section 7 cost code stored as text (e.g. "03", "00L").',
   });
 
+export const homeTakeoffMetricsSchema = z.object({
+  plumbingFixtures: z.number().nonnegative().optional(),
+  carpetSqFt: z.number().nonnegative().optional(),
+  lvpSqFt: z.number().nonnegative().optional(),
+  floorTileSqFt: z.number().nonnegative().optional(),
+  kitchenCtopSqFt: z.number().nonnegative().optional(),
+  kitchenSplashSqFt: z.number().nonnegative().optional(),
+  bathCtopSqFt: z.number().nonnegative().optional(),
+  bathSplashSqFt: z.number().nonnegative().optional(),
+  concreteFlatworkSqFt: z.number().nonnegative().optional(),
+  wallTileLf: z.number().nonnegative().optional(),
+  exteriorStoneSqFt: z.number().nonnegative().optional(),
+  exteriorLf: z.number().nonnegative().optional(),
+  cabinetCount: z.number().nonnegative().optional(),
+});
+export type HomeTakeoffMetrics = z.infer<typeof homeTakeoffMetricsSchema>;
+
 export const createHomeSchema = z.object({
   subdivisionCode: z.string().min(2).max(10),
   lot: z.string().min(1).max(20),
@@ -30,6 +47,58 @@ export const createHomeSchema = z.object({
   roofPitch: z.string().min(1).max(20).default('6:12'),
   exteriorFinishMix: z.string().max(200).default('Stucco + Stone'),
   planLibraryId: z.string().optional(),
+  modelName: z.string().max(120).nullable().optional(),
+  parcelNumber: z.string().max(64).nullable().optional(),
+  zoning: z.string().max(64).nullable().optional(),
+  lotAreaSqFt: z.number().int().nonnegative().nullable().optional(),
+  lotPriceCents: z.number().int().nonnegative().nullable().optional(),
+  porchSqFt: z.number().int().nonnegative().nullable().optional(),
+  rearPorchSqFt: z.number().int().nonnegative().nullable().optional(),
+  takeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
+});
+
+export const updateHomeSchema = z.object({
+  address: z.string().min(3).max(200).optional(),
+  planName: z.string().min(1).max(120).optional(),
+  elevation: z.string().min(1).max(60).optional(),
+  garageHanding: z.enum(['Left', 'Right', 'Detached', 'N/A']).optional(),
+  optionsSelected: z.array(z.string()).optional(),
+  finishedSqFt: z.number().int().positive().optional(),
+  garageSqFt: z.number().int().nonnegative().optional(),
+  bedrooms: z.number().int().positive().optional(),
+  baths: z.number().positive().optional(),
+  stories: z.number().int().positive().optional(),
+  plateHeightFt: z.number().positive().optional(),
+  roofPitch: z.string().min(1).max(20).optional(),
+  exteriorFinishMix: z.string().max(200).optional(),
+  modelName: z.string().max(120).nullable().optional(),
+  parcelNumber: z.string().max(64).nullable().optional(),
+  zoning: z.string().max(64).nullable().optional(),
+  lotAreaSqFt: z.number().int().nonnegative().nullable().optional(),
+  lotPriceCents: z.number().int().nonnegative().nullable().optional(),
+  porchSqFt: z.number().int().nonnegative().nullable().optional(),
+  rearPorchSqFt: z.number().int().nonnegative().nullable().optional(),
+  takeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
+});
+
+export const homePlanRevisionFileTypeSchema = z.enum([
+  'plan_set',
+  'redlines',
+  'specs',
+  'selections',
+  'engineering',
+]);
+export type HomePlanRevisionFileType = z.infer<typeof homePlanRevisionFileTypeSchema>;
+
+export const createHomePlanRevisionSchema = z.object({
+  revisionLabel: z.string().min(1).max(60),
+  fileType: homePlanRevisionFileTypeSchema,
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().nonnegative(),
+  storageKey: z.string().min(1).max(500),
+  isRedline: z.boolean().default(false),
+  notes: z.string().max(1000).optional(),
 });
 
 export const updateEstimateLineSchema = z.object({
@@ -37,6 +106,7 @@ export const updateEstimateLineSchema = z.object({
   unit: z.string().min(1).max(32).optional(),
   pricingSource: z.enum(['sub', 'supplier', 'fixed', 'allowance', 'none']).optional(),
   selectedSubId: z.string().nullable().optional(),
+  baseBudgetCents: z.number().int().nonnegative().optional(),
   unitPriceCents: z.number().int().nonnegative().optional(),
   fixedAmountCents: z.number().int().nonnegative().optional(),
   isAllowanceOrFixed: z.boolean().optional(),
@@ -61,6 +131,27 @@ export const createSubcontractorSchema = z.object({
   retainagePercent: z.number().min(0).max(20).default(0),
 });
 
+export const poSelectionItemSchema = z.object({
+  category: z.string().min(1).max(120),
+  value: z.string().min(1).max(300),
+  notes: z.string().max(500).optional(),
+});
+export type PoSelectionItem = z.infer<typeof poSelectionItemSchema>;
+
+export const poLineItemSchema = z.object({
+  costCode: costCodeTextSchema,
+  costType: z.string().max(60).optional(),
+  description: z.string().min(1).max(500),
+  quantity: z.number().nonnegative(),
+  unit: z.string().min(1).max(32),
+  unitCostCents: z.number().int(),
+  priceCents: z.number().int(),
+});
+export type PoLineItem = z.infer<typeof poLineItemSchema>;
+
+export const poKindSchema = z.enum(['contract', 'selection_release', 'change_order']);
+export type PoKind = z.infer<typeof poKindSchema>;
+
 export const createPurchaseOrderSchema = z.object({
   homeId: z.string().min(1),
   costCode: costCodeTextSchema,
@@ -70,6 +161,107 @@ export const createPurchaseOrderSchema = z.object({
   totalCents: z.number().int().nonnegative(),
   planRevision: z.string().min(1).max(40).default('Rev 1'),
   splitScopeOverrideReason: z.string().max(500).optional(),
+  quoteId: z.string().min(1).optional(),
+  parentPoId: z.string().min(1).optional(),
+  poKind: poKindSchema.default('contract'),
+  poTitle: z.string().max(200).optional(),
+  scheduledCompletion: isoDateSchema.optional(),
+  selections: z.array(poSelectionItemSchema).default([]),
+  lineItems: z.array(poLineItemSchema).default([]),
+});
+
+export const quoteKindSchema = z.enum(['base_bid', 'revision', 'supplemental_extra']);
+export type QuoteKind = z.infer<typeof quoteKindSchema>;
+
+export const quoteOptionItemSchema = z.object({
+  id: z.string().min(1).max(100),
+  label: z.string().min(1).max(200),
+  amountCents: z.number().int(), // positive = upgrade, negative = deduct
+  kind: z.enum(['upgrade', 'deduct', 'conditional', 'tier']),
+  selected: z.boolean(),
+  notes: z.string().max(500).optional(),
+});
+export type QuoteOptionItem = z.infer<typeof quoteOptionItemSchema>;
+
+export const quoteCostCodeSplitSchema = z.object({
+  costCode: costCodeTextSchema,
+  amountCents: z.number().int().nonnegative(),
+  label: z.string().max(200).optional(),
+});
+export type QuoteCostCodeSplit = z.infer<typeof quoteCostCodeSplitSchema>;
+
+export const quoteAttachmentTypeSchema = z.enum([
+  'bid_pdf',
+  'layout',
+  'spec_sheet',
+  'addendum',
+]);
+export type QuoteAttachmentType = z.infer<typeof quoteAttachmentTypeSchema>;
+
+export interface QuoteAttachmentDTO {
+  id: string;
+  quoteId: string;
+  attachmentType: QuoteAttachmentType;
+  fileName: string;
+  contentType: string;
+  fileSizeBytes: number;
+  revisionLabel: string;
+  uploadedAt: string;
+}
+
+export const createQuoteSchema = z.object({
+  homeId: z.string().min(1),
+  subCompanyId: z.string().min(1),
+  costCode: costCodeTextSchema,
+  responseDeadline: isoDateSchema,
+  quoteKind: quoteKindSchema.default('base_bid'),
+  vendorQuoteNumber: z.string().max(100).optional(),
+  vendorQuoteDate: isoDateSchema.optional(),
+  validUntil: isoDateSchema.optional(),
+  baseAmountCents: z.number().int().nonnegative(),
+  taxCents: z.number().int().nonnegative().default(0),
+  deliveryCents: z.number().int().nonnegative().default(0),
+  allowanceCents: z.number().int().nonnegative().default(0),
+  paymentTerms: z.string().max(200).optional(),
+  exclusions: z.string().max(2000).optional(),
+  options: z.array(quoteOptionItemSchema).default([]),
+  costCodeSplits: z.array(quoteCostCodeSplitSchema).default([]),
+  proposedQuantity: z.number().nonnegative().optional(),
+  comment: z.string().max(1000).optional(),
+});
+
+export const reviseQuoteSchema = z.object({
+  responseDeadline: isoDateSchema.optional(),
+  quoteKind: quoteKindSchema.default('revision'),
+  vendorQuoteNumber: z.string().max(100).optional(),
+  vendorQuoteDate: isoDateSchema.optional(),
+  validUntil: isoDateSchema.optional(),
+  baseAmountCents: z.number().int().nonnegative(),
+  taxCents: z.number().int().nonnegative().default(0),
+  deliveryCents: z.number().int().nonnegative().default(0),
+  allowanceCents: z.number().int().nonnegative().default(0),
+  paymentTerms: z.string().max(200).optional(),
+  exclusions: z.string().max(2000).optional(),
+  options: z.array(quoteOptionItemSchema).default([]),
+  costCodeSplits: z.array(quoteCostCodeSplitSchema).default([]),
+  proposedQuantity: z.number().nonnegative().optional(),
+  comment: z.string().max(1000).optional(),
+});
+
+export const updateQuoteOptionsSchema = z.object({
+  options: z.array(quoteOptionItemSchema),
+  costCodeSplits: z.array(quoteCostCodeSplitSchema).optional(),
+  exclusions: z.string().max(2000).optional(),
+  comment: z.string().max(1000).optional(),
+});
+
+export const createQuoteAttachmentSchema = z.object({
+  attachmentType: quoteAttachmentTypeSchema,
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().nonnegative(),
+  storageKey: z.string().min(1).max(500),
+  revisionLabel: z.string().min(1).max(60).default('Rev 1'),
 });
 
 export const quoteCounterSchema = z.object({
@@ -82,6 +274,95 @@ export const quoteDecisionSchema = z.object({
   decision: z.enum(['accept', 'reject', 'renegotiate']),
   note: z.string().max(1000).optional(),
 });
+
+export interface PoPdfData {
+  poNumber: string;
+  poKind: PoKind;
+  poType: 'subcontractor' | 'supplier';
+  poTitle?: string | null;
+  status: string;
+  planRevision: string;
+  issuedAt: string;
+  scheduledCompletion?: string | null;
+  masterAgreementRef?: string | null;
+  parentPoNumber?: string | null;
+  quoteReference?: string | null;
+  homeCode: string;
+  subdivisionName: string;
+  lot: string;
+  address: string;
+  planName: string;
+  elevation?: string | null;
+  modelName?: string | null;
+  parcelNumber?: string | null;
+  vendorName: string;
+  vendorAddress?: string | null;
+  vendorPhone?: string | null;
+  vendorContactName?: string | null;
+  vendorContactEmail?: string | null;
+  costCode: string;
+  costCodeName: string;
+  scopeSummary: string;
+  totalCents: number;
+  selections: PoSelectionItem[];
+  lineItems: PoLineItem[];
+  subSignedAt?: string | null;
+  approverSignedAt?: string | null;
+  approverName?: string | null;
+}
+
+export interface BudgetSheetPdfData {
+  homeCode: string;
+  subdivisionName: string;
+  lot: string;
+  address: string;
+  planName: string;
+  modelName?: string | null;
+  elevation?: string | null;
+  parcelNumber?: string | null;
+  zoning?: string | null;
+  finishedSqFt: number;
+  garageSqFt: number;
+  porchSqFt?: number | null;
+  rearPorchSqFt?: number | null;
+  lotAreaSqFt?: number | null;
+  lotPriceCents?: number | null;
+  soldAmountCents?: number | null;
+  stage: string;
+  estimateVersion: number;
+  generatedAt: string;
+  generatedBy?: string | null;
+  takeoffMetrics?: HomeTakeoffMetrics | null;
+  lines: Array<{
+    costCode: string;
+    costCodeName: string;
+    classificationCode?: string;
+    classificationName?: string;
+    pricingSource?: string;
+    selectedSubName?: string | null;
+    notes?: string | null;
+    baseBudgetCents: number;
+    estimatedCents: number;
+    estimatedFinalCents: number;
+    signedPoCents: number;
+    fixedCents: number;
+    billsAndPosCents: number;
+    finalBudgetCents: number;
+    varianceCents: number;
+    varianceVsBaseCents: number;
+  }>;
+  totalBaseBudgetCents: number;
+  totalEstimatedCents: number;
+  totalEstimatedFinalCents: number;
+  totalSignedPoCents: number;
+  totalFixedCents: number;
+  totalBillsAndPosCents: number;
+  totalFinalBudgetCents: number;
+  totalVarianceCents: number;
+  totalVarianceVsBaseCents: number;
+  canApprove: boolean;
+  blockingCostCodes: Array<{ costCode: string; reason: string }>;
+}
 
 export const createClarificationSchema = z.object({
   homeId: z.string().min(1),

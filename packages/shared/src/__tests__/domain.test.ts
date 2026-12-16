@@ -5,6 +5,7 @@ import {
   INTERNAL_ONLY_COST_CODES,
   canAccess,
   calculateFinalBudget,
+  calculateNormalizedQuoteTotalCents,
   checkSubComplianceForPO,
   formatPoNumber,
   isCostCodeTextValid,
@@ -235,5 +236,100 @@ describe('Section 9 Business Rules (PO Format, Budget Build, Homeowner Redaction
     expect(json).not.toContain('00L');
     expect(json).not.toContain('93');
     expect(json).not.toContain('unitPriceCents');
+  });
+});
+
+describe('LK 25 Alignment (Normalized Quotes & PO Kind Budget Rules)', () => {
+  it('computes normalized quote total from base, tax, delivery, and selected options without double-counting allowance', () => {
+    const total = calculateNormalizedQuoteTotalCents({
+      baseAmountCents: 1_200_000,
+      taxCents: 84_000,
+      deliveryCents: 25_000,
+      allowanceCents: 300_000, // informational breakout already inside baseAmountCents
+      options: [
+        { amountCents: 150_000, selected: true },
+        { amountCents: -40_000, selected: true },
+        { amountCents: 500_000, selected: false },
+      ],
+    });
+    expect(total).toBe(1_419_000);
+
+    expect(calculateNormalizedQuoteTotalCents({ baseAmountCents: 500_000 })).toBe(500_000);
+  });
+
+  it('ignores selection_release POs while summing contract and change_order POs and tracks base budget variance', () => {
+    // A $0 or non-zero selection_release PO alone must NOT satisfy a priced sub line
+    const blockedBySelectionReleaseOnly = calculateFinalBudget(
+      [
+        {
+          costCode: '42',
+          costCodeName: 'Cabinets',
+          pricingSource: 'sub',
+          baseBudgetCents: 1_800_000,
+          estimatedAmountCents: 1_900_000,
+          isAllowanceOrFixed: false,
+        },
+      ],
+      [
+        {
+          costCode: '42',
+          totalCents: 0,
+          status: 'fully_signed',
+          poKind: 'selection_release',
+        },
+      ],
+      []
+    );
+    expect(blockedBySelectionReleaseOnly.canApprove).toBe(false);
+    expect(blockedBySelectionReleaseOnly.blockingCostCodes[0]?.costCode).toBe('42');
+    expect(blockedBySelectionReleaseOnly.lines[0]?.signedPoCents).toBe(0);
+    expect(blockedBySelectionReleaseOnly.lines[0]?.estimatedFinalCents).toBe(1_900_000);
+    expect(blockedBySelectionReleaseOnly.lines[0]?.varianceVsBaseCents).toBe(100_000);
+
+    // Contract + Change Order POs sum cleanly while selection_release (even if non-zero) is ignored
+    const withContractAndCo = calculateFinalBudget(
+      [
+        {
+          costCode: '42',
+          costCodeName: 'Cabinets',
+          pricingSource: 'sub',
+          baseBudgetCents: 1_800_000,
+          estimatedAmountCents: 1_900_000,
+          isAllowanceOrFixed: false,
+        },
+      ],
+      [
+        {
+          costCode: '42',
+          totalCents: 1_850_000,
+          status: 'fully_signed',
+          poKind: 'contract',
+        },
+        {
+          costCode: '42',
+          totalCents: 125_000,
+          status: 'fully_signed',
+          poKind: 'change_order',
+        },
+        {
+          costCode: '42',
+          totalCents: 99_999,
+          status: 'fully_signed',
+          poKind: 'selection_release',
+        },
+      ],
+      []
+    );
+    expect(withContractAndCo.canApprove).toBe(true);
+    expect(withContractAndCo.lines[0]?.signedPoCents).toBe(1_975_000);
+    expect(withContractAndCo.lines[0]?.billsAndPosCents).toBe(1_975_000);
+    expect(withContractAndCo.lines[0]?.estimatedFinalCents).toBe(1_975_000);
+    expect(withContractAndCo.lines[0]?.baseBudgetCents).toBe(1_800_000);
+    expect(withContractAndCo.lines[0]?.varianceCents).toBe(75_000);
+    expect(withContractAndCo.lines[0]?.varianceVsBaseCents).toBe(175_000);
+    expect(withContractAndCo.baseBudgetCents).toBe(1_800_000);
+    expect(withContractAndCo.billsAndPosCents).toBe(1_975_000);
+    expect(withContractAndCo.estimatedFinalCents).toBe(1_975_000);
+    expect(withContractAndCo.varianceVsBaseCents).toBe(175_000);
   });
 });

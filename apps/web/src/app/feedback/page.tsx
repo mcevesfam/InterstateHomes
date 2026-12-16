@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -113,12 +113,16 @@ export default function FeedbackPage() {
     }
   };
 
-  const loadDetail = async (id: string) => {
+  const detailRequestSeqRef = useRef(0);
+
+  const loadDetail = async (id: string, isCancelled?: () => boolean) => {
+    const seq = ++detailRequestSeqRef.current;
     try {
       const res = await apiFetch<{ item: FeedbackItemAdminDTO | FeedbackItemReporterDTO }>(
         `/api/feedback/${id}`,
         { role, subCompanyId }
       );
+      if (isCancelled?.() || detailRequestSeqRef.current !== seq) return;
       setDetail(res.item);
       if ('fixPlans' in res.item && res.item.fixPlans && res.item.fixPlans.length > 0) {
         setSelectedPlanVersion(res.item.fixPlans[0]!.version);
@@ -126,6 +130,7 @@ export default function FeedbackPage() {
         setSelectedPlanVersion(null);
       }
     } catch (err) {
+      if (isCancelled?.() || detailRequestSeqRef.current !== seq) return;
       setDetail(null);
       setToast({
         type: 'err',
@@ -140,11 +145,17 @@ export default function FeedbackPage() {
   }, [role, subCompanyId, statusFilter, categoryFilter]);
 
   useEffect(() => {
-    if (selectedId) {
-      void loadDetail(selectedId);
-    } else {
+    if (!selectedId) {
+      detailRequestSeqRef.current += 1;
       setDetail(null);
+      setSelectedPlanVersion(null);
+      return;
     }
+    let cancelled = false;
+    void loadDetail(selectedId, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId, role, subCompanyId]);
 
   useEffect(() => {

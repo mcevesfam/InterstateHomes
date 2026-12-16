@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { COST_CODES, canAccess } from '@interstate/shared';
 import { apiFetch } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
@@ -32,6 +32,8 @@ export default function ClarificationsPage() {
 
   const [items, setItems] = useState<Clarification[]>([]);
   const [homes, setHomes] = useState<HomeOption[]>([]);
+  const [subCostCodesServed, setSubCostCodesServed] = useState<string[]>([]);
+  const [assignedCostCodesByHome, setAssignedCostCodesByHome] = useState<Record<string, string[]>>({});
   const [statusFilter, setStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -59,17 +61,66 @@ export default function ClarificationsPage() {
     setLoading(true);
     setLoadError(null);
     try {
-      const [clrRes, homesRes] = await Promise.all([
+      const isSubRole = role === 'subcontractor';
+      const [clrRes, homesRes, subsRes, quotesRes, posRes] = await Promise.all([
         apiFetch<{ clarifications: Clarification[] }>('/api/clarifications', { role, subCompanyId }),
         canCreate
           ? apiFetch<{ homes: HomeOption[] }>('/api/homes', { role, subCompanyId }).catch(() => ({
               homes: [],
             }))
           : Promise.resolve({ homes: [] }),
+        canCreate && isSubRole
+          ? apiFetch<{ subcontractors: Array<{ costCodesServed?: string[] }> }>('/api/subcontractors', {
+              role,
+              subCompanyId,
+            }).catch(() => ({ subcontractors: [] }))
+          : Promise.resolve({ subcontractors: [] }),
+        canCreate && isSubRole
+          ? apiFetch<{ quotes: Array<{ homeId: string; costCode: string }> }>('/api/quotes', {
+              role,
+              subCompanyId,
+            }).catch(() => ({ quotes: [] }))
+          : Promise.resolve({ quotes: [] }),
+        canCreate && isSubRole
+          ? apiFetch<{ purchaseOrders: Array<{ homeId: string; costCode: string }> }>(
+              '/api/purchase-orders',
+              { role, subCompanyId }
+            ).catch(() => ({ purchaseOrders: [] }))
+          : Promise.resolve({ purchaseOrders: [] }),
       ]);
       setItems(clrRes.clarifications);
       setHomes(homesRes.homes);
-      setHomeId((prev) => prev || homesRes.homes[0]?.id || '');
+      setHomeId((prev) =>
+        prev && homesRes.homes.some((h) => h.id === prev) ? prev : homesRes.homes[0]?.id || ''
+      );
+
+      if (isSubRole) {
+        const byHome: Record<string, Set<string>> = {};
+        for (const q of quotesRes.quotes) {
+          if (!q.homeId || !q.costCode) continue;
+          byHome[q.homeId] ??= new Set();
+          byHome[q.homeId]!.add(q.costCode);
+        }
+        for (const p of posRes.purchaseOrders) {
+          if (!p.homeId || !p.costCode) continue;
+          byHome[p.homeId] ??= new Set();
+          byHome[p.homeId]!.add(p.costCode);
+        }
+        const mappedByHome: Record<string, string[]> = {};
+        for (const [hId, codes] of Object.entries(byHome)) {
+          mappedByHome[hId] = Array.from(codes);
+        }
+        setAssignedCostCodesByHome(mappedByHome);
+
+        const served = new Set<string>(subsRes.subcontractors[0]?.costCodesServed ?? []);
+        for (const codes of Object.values(byHome)) {
+          for (const c of codes) served.add(c);
+        }
+        setSubCostCodesServed(Array.from(served));
+      } else {
+        setAssignedCostCodesByHome({});
+        setSubCostCodesServed([]);
+      }
     } catch (err: unknown) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load clarifications.');
     } finally {
@@ -119,9 +170,33 @@ export default function ClarificationsPage() {
   };
 
   const filtered = items.filter((i) => statusFilter === 'all' || i.status === statusFilter);
-  const selectableCostCodes = COST_CODES.filter(
-    (cc) => cc.code !== '00' && (canSeeInternal || !cc.isInternalOnly)
+  const baseSelectableCostCodes = useMemo(
+    () => COST_CODES.filter((cc) => cc.code !== '00' && (canSeeInternal || !cc.isInternalOnly)),
+    [canSeeInternal]
   );
+
+  const selectableCostCodes = useMemo(() => {
+    if (role !== 'subcontractor') return baseSelectableCostCodes;
+    const forHome = homeId ? assignedCostCodesByHome[homeId] : undefined;
+    const scopedSet =
+      forHome && forHome.length > 0
+        ? new Set(forHome)
+        : subCostCodesServed.length > 0
+          ? new Set(subCostCodesServed)
+          : null;
+    if (!scopedSet) return baseSelectableCostCodes;
+    const scoped = baseSelectableCostCodes.filter((cc) => scopedSet.has(cc.code));
+    return scoped.length > 0 ? scoped : baseSelectableCostCodes;
+  }, [role, homeId, assignedCostCodesByHome, subCostCodesServed, baseSelectableCostCodes]);
+
+  useEffect(() => {
+    if (
+      selectableCostCodes.length > 0 &&
+      !selectableCostCodes.some((cc) => cc.code === costCode)
+    ) {
+      setCostCode(selectableCostCodes[0]!.code);
+    }
+  }, [selectableCostCodes, costCode]);
 
   return (
     <div className="space-y-5 min-w-0">
@@ -227,6 +302,13 @@ export default function ClarificationsPage() {
                   </option>
                 ))}
               </select>
+              {role === 'subcontractor' ? (
+                <span className="block text-[11px] text-[#5F5F5A]">
+                  {homes.length === 0
+                    ? 'No assigned homes yet — clarifications unlock once a quote or PO is issued.'
+                    : 'Scoped to trade codes assigned to your company on this home.'}
+                </span>
+              ) : null}
             </label>
             <label className="space-y-1 block">
               <span className="font-semibold text-[#3B3B38]">Category</span>
