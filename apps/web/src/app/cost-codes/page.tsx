@@ -38,7 +38,7 @@ export default function CostCodesPage() {
             Master Cost Codes ({COST_CODES.length} Codes / {COST_CLASSIFICATIONS.length} Classifications)
           </h1>
           <p className="text-xs text-[#5F5F5A] mt-0.5">
-            Section 7 &amp; Business Rule 12 — Stored strictly as text everywhere (e.g. &quot;03&quot;, &quot;00L&quot;).
+            Master construction cost codes across all divisions (stored as text codes, e.g. &quot;03&quot;, &quot;00L&quot;).
           </p>
         </div>
         <div className="flex flex-col sm:flex-row w-full sm:w-auto gap-2 shrink-0">

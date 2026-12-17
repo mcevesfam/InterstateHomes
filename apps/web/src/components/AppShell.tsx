@@ -984,7 +984,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <div className="h-[100dvh] overflow-hidden md:h-auto md:min-h-screen md:overflow-visible flex flex-col md:flex-row bg-[#F4F4F1] text-[#111111]">
+    <div className="fixed inset-0 overflow-hidden md:static md:h-auto md:min-h-screen md:overflow-visible flex flex-col md:flex-row bg-[#F4F4F1] text-[#111111]">
       {/* Mobile Two-Zone Top Header (< md) */}
       <header data-print-hide="true" className="md:hidden shrink-0 z-40">
         {/* Zone 1: iPhone Notch Shield */}
@@ -1065,12 +1065,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         aria-label="Primary navigation"
         className={`${
           mobileNavOpen ? 'translate-x-0 pointer-events-auto' : '-translate-x-full pointer-events-none'
-        } fixed inset-y-0 left-0 z-[60] h-[100dvh] w-72 max-w-[85vw] flex flex-col overflow-hidden bg-[#0E1320] text-white border-r border-[#2C2C2A] transition-transform duration-200 ease-out md:sticky md:top-0 md:h-screen md:z-auto md:w-60 md:max-w-none md:translate-x-0 md:pointer-events-auto md:flex shrink-0`}
+        } fixed inset-y-0 left-0 z-[60] w-72 max-w-[85vw] flex flex-col overflow-hidden bg-[#0E1320] text-white border-r border-[#2C2C2A] transition-transform duration-200 ease-out md:sticky md:top-0 md:h-screen md:z-auto md:w-60 md:max-w-none md:translate-x-0 md:pointer-events-auto md:flex shrink-0`}
       >
         <div className="flex-1 min-h-0 flex flex-col">
           {/* Mobile Drawer Header */}
           <div className="md:hidden shrink-0 safe-top bg-[#0E1320] border-b border-[#2C2C2A]">
-            <div className="py-4 px-4 flex items-center justify-between gap-3">
+            <div className="py-2.5 px-4 flex items-center justify-between gap-3">
               <InterstateLogo variant="dark" />
               <button
                 type="button"
@@ -1091,7 +1091,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-2.5 sidebar-scroll">
+          <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-2 sidebar-scroll">
             {groups.map((group) => (
               <div key={group.heading}>
                 <div className="px-2.5 mb-1 text-[10px] font-display font-semibold tracking-[0.12em] text-[#9D9D97]">
@@ -1143,7 +1143,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         {/* Footer: Authenticated Session Panel (cookie session) OR Role Preview Switcher (Demo mode) */}
         {user && authenticated ? (
-          <div className="shrink-0 p-3.5 border-t border-white/10 bg-[#0E1320] space-y-2.5 safe-bottom md:pb-3.5">
+          <div className="shrink-0 p-3 md:p-3.5 border-t border-white/10 bg-[#0E1320] space-y-1.5 md:space-y-2.5 safe-bottom md:pb-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-white truncate">{user.fullName}</div>

@@ -90,6 +90,10 @@ button, a {
 }
 
 @media (max-width: 767px) {
+  html {
+    background-color: var(--night);
+  }
+
   html,
   body {
     height: 100%;

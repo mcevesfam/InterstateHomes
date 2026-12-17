@@ -1609,10 +1609,11 @@ export default function QuotesPage() {
                         </span>
                       ) : null}
                     </div>
-                    <div className="text-xs text-[#5F5F5A] mt-1 break-words">
-                      {q.subName} · Response deadline {q.responseDeadline}
-                      {q.vendorQuoteNumber ? ` · Quote #${q.vendorQuoteNumber}` : ''}
-                      {q.paymentTerms ? ` · ${q.paymentTerms}` : ''}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#5F5F5A] mt-1">
+                      <span className="font-medium text-[#3B3B38]">{q.subName}</span>
+                      <span>Response deadline {q.responseDeadline}</span>
+                      {q.vendorQuoteNumber ? <span>Quote #{q.vendorQuoteNumber}</span> : null}
+                      {q.paymentTerms ? <span>{q.paymentTerms}</span> : null}
                     </div>
                   </div>
                   <div className="flex items-baseline justify-between gap-3 sm:block sm:text-right border-t sm:border-t-0 border-[#E3E3DE] pt-2.5 sm:pt-0 shrink-0">

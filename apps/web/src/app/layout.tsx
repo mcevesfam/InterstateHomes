@@ -36,6 +36,16 @@ export const metadata: Metadata = {
   title: 'Interstate Homes · Estimating, Subcontracts & Budgets',
   description:
     'Internal estimating, subcontractor compliance, purchase orders, and live job cost budget platform for Interstate Homes.',
+  manifest: '/manifest.webmanifest',
+  icons: {
+    icon: [
+      { url: '/icons/favicon-32.png', sizes: '32x32', type: 'image/png' },
+      { url: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+    ],
+    apple: [
+      { url: '/icons/apple-touch-icon.png', sizes: '180x180', type: 'image/png' },
+    ],
+  },
   appleWebApp: {
     capable: true,
     title: 'Interstate Homes',
