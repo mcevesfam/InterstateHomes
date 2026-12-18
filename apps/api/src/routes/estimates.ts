@@ -278,6 +278,7 @@ async function loadPostgresHomeEstimate(homeId: string) {
       subdivisionName: subdivision?.name ?? home.subdivisionCode,
       lot: home.lot,
       address: home.address,
+      planLibraryId: home.planId ?? null,
       planName: home.planName,
       elevation: home.elevation,
       garageHanding: home.garageHanding,
@@ -340,6 +341,7 @@ export async function registerEstimateRoutes(app: FastifyInstance) {
         return {
           home: {
             ...home,
+            planLibraryId: home.planLibraryId ?? null,
             modelName: home.modelName ?? null,
             parcelNumber: home.parcelNumber ?? null,
             zoning: home.zoning ?? null,

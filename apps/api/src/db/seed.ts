@@ -36,7 +36,36 @@ const INITIAL_SUBDIVISIONS = [
   { code: 'SH', name: 'Sand Hollow', city: 'Hurricane', jurisdiction: 'Washington County', defaultHoaFeeCents: 140000 },
 ];
 
+function buildBasePlanSeed(
+  planName: string,
+  baseFinishedSqFt: number,
+  bedrooms: number,
+  baths: string,
+  stories: number,
+  notes: string
+) {
+  return {
+    planName,
+    modelName: planName,
+    defaultElevation: 'Standard',
+    defaultGarageHanding: 'Right',
+    baseFinishedSqFt,
+    baseGarageSqFt: 0,
+    porchSqFt: null,
+    rearPorchSqFt: null,
+    bedrooms,
+    baths,
+    stories,
+    plateHeightFt: '9.00',
+    roofPitch: '5:12',
+    exteriorFinishMix: 'Stucco + Stone',
+    notes,
+  };
+}
+
 const STARTER_PLANS = [
+  buildBasePlanSeed('Plan 1418', 1418, 3, '2.0', 1, "2-car garage · 40' x 50' footprint · 1,418 sf main."),
+  buildBasePlanSeed('Slate', 1438, 3, '2.0', 1, "2-car garage · 47.5' x 40.5' footprint · 1,438 sf main."),
   {
     planName: 'Watchman',
     modelName: 'Watchman',
@@ -52,8 +81,25 @@ const STARTER_PLANS = [
     plateHeightFt: '9.00',
     roofPitch: '4:12',
     exteriorFinishMix: 'Stucco + Stone',
-    notes: 'Standard Watchman floor plan (seeded from LK 22 specs).',
+    notes: "Standard Watchman floor plan (3-car garage, 56' x 53.2' footprint, 1,551 sf main; LK 22 baseline).",
   },
+  buildBasePlanSeed('Cypress', 1625, 3, '2.0', 1, "2-car garage · 50' x 60' footprint · 1,625 sf main."),
+  buildBasePlanSeed('Riverside', 1682, 4, '2.0', 1, "2-car garage · 53' x 61' footprint · 1,682 sf main."),
+  buildBasePlanSeed('Sentinel', 1708, 3, '2.5', 1, "2-car garage · 60' x 48' footprint · 1,708 sf main."),
+  buildBasePlanSeed('Slate II', 1777, 4, '3.0', 1, "Includes Casita · 3-car garage · 61' x 46' footprint · 1,777 sf main."),
+  buildBasePlanSeed('Subway', 1778, 3, '2.0', 1, "3-car garage · 58' x 64' footprint · 1,778 sf main."),
+  buildBasePlanSeed('Cobalt', 1818, 4, '3.0', 1, "Includes Casita · 2-car garage · 53' x 55' footprint · 1,739 sf main."),
+  buildBasePlanSeed('Sycamore', 1860, 3, '2.0', 1, "2-car garage · 55' x 49' footprint · 1,860 sf main."),
+  buildBasePlanSeed('Willow', 1873, 4, '2.0', 1, "3.5-car garage · 67'8\" x 51' footprint · 1,873 sf main."),
+  buildBasePlanSeed('Slate III', 1974, 4, '3.0', 1, "Includes Casita · 3-car garage · 61' x 46' footprint · 1,974 sf main."),
+  buildBasePlanSeed('Feldspar', 1975, 4, '2.5', 1, "3-car garage · 62' x 59' footprint · 1,975 sf main."),
+  buildBasePlanSeed('Ranger', 2006, 4, '3.0', 1, "Includes Casita · 3-car garage · 50' x 61' footprint · 2,006 sf main."),
+  buildBasePlanSeed('Feldspar II', 2070, 5, '3.5', 1, "Includes Casita · 3-car garage · 62' x 59' footprint · 2,070 sf main."),
+  buildBasePlanSeed('Whiptail', 2101, 3, '2.0', 1, "3-car garage · 55' x 65'6\" footprint · 2,101 sf main."),
+  buildBasePlanSeed('Kinesava', 2127, 4, '2.5', 1, "3-car garage · 55' x 65'8\" footprint · 2,127 sf main."),
+  buildBasePlanSeed('Sentinel II', 2230, 4, '3.5', 1, "Includes Casita · 3-car garage · 75'7\" x 44'8\" footprint · 2,230 sf main."),
+  buildBasePlanSeed('Kanarra', 2270, 3, '3.5', 1, "Includes Casita · 3-car garage · 55' x 74'3\" footprint · 2,270 sf main."),
+  buildBasePlanSeed('Ranger II', 2356, 4, '3.5', 1, "Includes Casita · 3-car garage · 50' x 72' footprint · 2,356 sf main."),
   {
     planName: 'Zion 2450',
     modelName: 'Zion 2450-MD',
@@ -82,6 +128,15 @@ const STARTER_PLANS = [
     },
     notes: 'Standard Zion 2450 floor plan.',
   },
+  buildBasePlanSeed('Ranger III', 2460, 4, '3.5', 1, "Includes Casita · 3-car garage · 55' x 64' footprint · 2,460 sf main."),
+  buildBasePlanSeed('Sequoia', 2478, 4, '2.5', 2, "2-car garage · 40' x 43' footprint · 1,078 sf main / 1,405 sf upper."),
+  buildBasePlanSeed('Oak', 2542, 5, '2.5', 2, "3-car garage · 50' x 44' footprint · 1,384 sf main / 1,158 sf upper."),
+  buildBasePlanSeed('Kiva', 2591, 3, '3.5', 1, "Includes Casita · 3-car garage · 59' x 71' footprint · 2,591 sf main."),
+  buildBasePlanSeed('Sinawava', 2600, 4, '3.5', 1, "Includes Casita · 3-car garage · 62' x 70' footprint · 2,600 sf main."),
+  buildBasePlanSeed('Tempi', 2843, 5, '4.5', 1, "Includes Casita · 3-car garage · 58.5' x 81' footprint · 2,843 sf main."),
+  buildBasePlanSeed('Kayenta', 2887, 5, '3.0', 2, "2-car garage · 44' x 61' footprint · 1,775 sf main / 1,112 sf lower."),
+  buildBasePlanSeed('Grandstaff', 2912, 4, '3.5', 1, "Includes Casita · 2.5-car garage · 57' x 75' footprint · 2,912 sf main."),
+  buildBasePlanSeed('Angels Landing', 3391, 5, '4.0', 2, "3-car garage · 55' x 48' footprint · 1,759 sf main / 1,632 sf lower."),
 ];
 
 async function seedStarterPlans(db: ReturnType<typeof getDb>) {

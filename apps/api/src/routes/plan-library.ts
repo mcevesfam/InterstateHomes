@@ -1052,7 +1052,7 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
           planId: id,
           costCode: q.costCode,
           quantity: q.quantity,
-          unit: q.unit.trim(),
+          unit: q.unit.trim() || 'LS',
           sourceNote: normalizeOptionalText(q.sourceNote) ?? null,
           updatedAt: now,
         }));
@@ -1131,7 +1131,7 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
                 planId: id,
                 costCode: q.costCode,
                 quantity: String(q.quantity),
-                unit: q.unit.trim(),
+                unit: q.unit.trim() || 'LS',
                 sourceNote: normalizeOptionalText(q.sourceNote) ?? null,
                 updatedAt: now,
               }))

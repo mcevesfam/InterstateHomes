@@ -125,18 +125,19 @@ export function SaveToPlanLibraryModal({
     setSubmitting(true);
     setError(null);
     try {
+      const trimmedNotes = notes.trim();
       const payload =
         mode === 'update'
           ? {
               mode: 'update' as const,
               targetPlanId: targetPlanId.trim(),
-              notes: notes.trim() || null,
+              ...(trimmedNotes ? { notes: trimmedNotes } : {}),
               includeQuantities,
             }
           : {
               mode: 'create' as const,
               planName: planName.trim(),
-              notes: notes.trim() || null,
+              notes: trimmedNotes || null,
               includeQuantities,
             };
 
