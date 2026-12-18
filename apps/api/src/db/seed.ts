@@ -14,6 +14,7 @@ import {
   estimateLines,
   estimates,
   homes,
+  planLibrary,
   purchaseOrders,
   quoteRounds,
   quotes,
@@ -34,6 +35,63 @@ const INITIAL_SUBDIVISIONS = [
   { code: 'ZV', name: 'Zion Vista', city: 'Hurricane', jurisdiction: 'Hurricane City', defaultHoaFeeCents: 110000 },
   { code: 'SH', name: 'Sand Hollow', city: 'Hurricane', jurisdiction: 'Washington County', defaultHoaFeeCents: 140000 },
 ];
+
+const STARTER_PLANS = [
+  {
+    planName: 'Watchman',
+    modelName: 'Watchman',
+    defaultElevation: 'Traditional',
+    defaultGarageHanding: 'Right',
+    baseFinishedSqFt: 1551,
+    baseGarageSqFt: 865,
+    porchSqFt: 220,
+    rearPorchSqFt: null,
+    bedrooms: 3,
+    baths: '2.0',
+    stories: 1,
+    plateHeightFt: '9.00',
+    roofPitch: '4:12',
+    exteriorFinishMix: 'Stucco + Stone',
+    notes: 'Standard Watchman floor plan (seeded from LK 22 specs).',
+  },
+  {
+    planName: 'Zion 2450',
+    modelName: 'Zion 2450-MD',
+    defaultElevation: 'Modern Desert',
+    defaultGarageHanding: 'Right',
+    baseFinishedSqFt: 2450,
+    baseGarageSqFt: 720,
+    porchSqFt: 185,
+    rearPorchSqFt: 320,
+    bedrooms: 4,
+    baths: '3.0',
+    stories: 1,
+    plateHeightFt: '9.00',
+    roofPitch: '5:12',
+    exteriorFinishMix: 'Stucco + Stone',
+    defaultTakeoffMetricsJson: {
+      lvpSqFt: 1120,
+      carpetSqFt: 840,
+      bathCtopSqFt: 38,
+      cabinetCount: 28,
+      floorTileSqFt: 340,
+      kitchenCtopSqFt: 68,
+      plumbingFixtures: 14,
+      exteriorStoneSqFt: 410,
+      concreteFlatworkSqFt: 1850,
+    },
+    notes: 'Standard Zion 2450 floor plan.',
+  },
+];
+
+async function seedStarterPlans(db: ReturnType<typeof getDb>) {
+  for (const plan of STARTER_PLANS) {
+    await db
+      .insert(planLibrary)
+      .values(plan)
+      .onConflictDoNothing({ target: planLibrary.planName });
+  }
+}
 
 async function seedStagingQaData(db: ReturnType<typeof getDb>, initialAdminPassword: string) {
   // 1. Seed 2 Staging subcontractors (1 fully compliant on 31 Drywall, 1 expired COI on 19 Plumbing)
@@ -519,6 +577,8 @@ async function seed() {
       .onConflictDoNothing({ target: subdivisions.code });
   }
 
+  await seedStarterPlans(db);
+
   await db
     .insert(systemSettings)
     .values({
@@ -571,7 +631,7 @@ async function seed() {
   }
 
   console.log(
-    `Seeded ${COST_CLASSIFICATIONS.length} classifications, ${COST_CODES.length} cost codes, ${INITIAL_SUBDIVISIONS.length} subdivisions, default system settings, and initial admins (${initialAdmins.map((a) => a.email).join(', ')}).`
+    `Seeded ${COST_CLASSIFICATIONS.length} classifications, ${COST_CODES.length} cost codes, ${INITIAL_SUBDIVISIONS.length} subdivisions, ${STARTER_PLANS.length} starter plans, default system settings, and initial admins (${initialAdmins.map((a) => a.email).join(', ')}).`
   );
 
   // Opt-in Staging QA role accounts & sample workflow records (NEVER runs unless explicitly set)

@@ -23,6 +23,7 @@ import {
   estimates,
   homePlanRevisions,
   homes,
+  planLibrary,
   planLibraryQuantities,
   purchaseOrders,
   quotes,
@@ -73,6 +74,7 @@ function serializeDemoHome(
 ) {
   return {
     ...h,
+    planLibraryId: h.planLibraryId ?? null,
     modelName: h.modelName ?? null,
     parcelNumber: h.parcelNumber ?? null,
     zoning: h.zoning ?? null,
@@ -99,6 +101,7 @@ function serializeDbHome(
     subdivisionName,
     lot: h.lot,
     address: h.address,
+    planLibraryId: h.planId ?? null,
     planName: h.planName,
     elevation: h.elevation,
     garageHanding: h.garageHanding,
@@ -370,11 +373,71 @@ export async function registerHomesRoutes(app: FastifyInstance) {
       const subCode = d.subdivisionCode.trim().toUpperCase();
       const homeCode = `${subCode} ${d.lot.trim()}`;
 
+      let normalizedInitialUpload: {
+        fileName: string;
+        contentType: string;
+        fileSizeBytes: number;
+        storageKey: string;
+        fileType: DemoHomePlanRevision['fileType'];
+        revisionLabel: string;
+      } | null = null;
+
+      if (d.initialPlanUpload) {
+        const u = d.initialPlanUpload;
+        if (!hasValidStorageKeyPrefix(u.storageKey, 'plan-intake/')) {
+          return reply.status(400).send({
+            error: 'InvalidStorageKey',
+            message:
+              'Initial plan upload storageKey must start with "plan-intake/" and contain no path traversal.',
+          });
+        }
+        const normalizedMime = normalizeMimeType(u.contentType);
+        if (!validateAllowedMimeType(normalizedMime)) {
+          return reply.status(400).send({
+            error: 'UnsupportedMediaType',
+            message:
+              'Only PDF, PNG, JPEG, and WebP files are allowed (application/pdf, image/png, image/jpeg, image/webp).',
+          });
+        }
+        const maxPlanUploadMb = await getMaxPlanUploadMb();
+        try {
+          validateUploadSize(u.fileSizeBytes, maxPlanUploadMb);
+        } catch (err) {
+          return reply.status(413).send({
+            error: 'PayloadTooLarge',
+            message: err instanceof Error ? err.message : 'File exceeds maximum upload size.',
+          });
+        }
+        normalizedInitialUpload = {
+          fileName: u.fileName.trim(),
+          contentType: normalizedMime,
+          fileSizeBytes: u.fileSizeBytes,
+          storageKey: u.storageKey,
+          fileType: u.fileType,
+          revisionLabel: u.revisionLabel.trim(),
+        };
+      }
+
       if (isUsingDemoStore()) {
         if (demoStore.homes.some((h) => h.homeCode === homeCode)) {
           return reply.status(409).send({ error: 'DuplicateHomeCode', message: `${homeCode} already exists.` });
         }
 
+        let resolvedPlanLibraryId: string | null = null;
+        if (d.planLibraryId !== undefined) {
+          const matchedPlan = demoStore.planLibrary.find(
+            (p) => p.id === d.planLibraryId && p.active
+          );
+          if (!matchedPlan) {
+            return reply.status(400).send({
+              error: 'InvalidPlanLibraryId',
+              message: 'Selected Plan Library entry does not exist or is inactive.',
+            });
+          }
+          resolvedPlanLibraryId = matchedPlan.id;
+        }
+
+        const initialRevisionLabel = normalizedInitialUpload?.revisionLabel ?? 'Rev 1';
         const id = `home-${subCode.toLowerCase()}-${d.lot.trim().toLowerCase()}-${Date.now().toString(36)}`;
         const newHome: DemoHome = {
           id,
@@ -383,6 +446,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           subdivisionName: demoStore.helper.getSubdivisionName(subCode),
           lot: d.lot.trim(),
           address: d.address,
+          planLibraryId: resolvedPlanLibraryId,
           planName: d.planName,
           elevation: d.elevation,
           garageHanding: d.garageHanding,
@@ -403,11 +467,27 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           takeoffMetrics: d.takeoffMetrics ?? null,
           stage: 'plan_intake' as const,
           soldAmountCents: null,
-          planRevision: 'Rev 1',
+          planRevision: initialRevisionLabel,
           createdAt: new Date().toISOString(),
         };
 
         demoStore.homes.unshift(newHome);
+        if (normalizedInitialUpload) {
+          demoStore.homePlanRevisions.unshift({
+            id: `hpr-${crypto.randomUUID()}`,
+            homeId: id,
+            revisionLabel: normalizedInitialUpload.revisionLabel,
+            fileType: normalizedInitialUpload.fileType,
+            fileName: normalizedInitialUpload.fileName,
+            contentType: normalizedInitialUpload.contentType,
+            fileSizeBytes: normalizedInitialUpload.fileSizeBytes,
+            storageKey: normalizedInitialUpload.storageKey,
+            isRedline: normalizedInitialUpload.fileType === 'redlines',
+            notes: null,
+            uploadedBy: request.actor.userId ?? null,
+            uploadedAt: new Date().toISOString(),
+          });
+        }
         demoStore.estimates.set(id, {
           id: `est-${id}`,
           homeId: id,
@@ -444,6 +524,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           ipAddress: request.ip,
           afterValues: {
             homeCode,
+            planLibraryId: resolvedPlanLibraryId,
             planName: d.planName,
             finishedSqFt: d.finishedSqFt,
             modelName: newHome.modelName,
@@ -451,11 +532,35 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           },
         });
 
-        return reply.status(201).send({ home: serializeDemoHome(newHome, canSeeInternal) });
+        return reply
+          .status(201)
+          .send({ home: serializeDemoHome(newHome, canSeeInternal, initialRevisionLabel) });
       }
 
       // Postgres mode
       const db = getDb();
+      let planId: string | null = null;
+      if (d.planLibraryId !== undefined) {
+        if (!isValidUuid(d.planLibraryId)) {
+          return reply.status(400).send({
+            error: 'InvalidPlanLibraryId',
+            message: 'Selected Plan Library entry does not exist or is inactive.',
+          });
+        }
+        const [matchedPlan] = await db
+          .select({ id: planLibrary.id })
+          .from(planLibrary)
+          .where(and(eq(planLibrary.id, d.planLibraryId), eq(planLibrary.active, true)))
+          .limit(1);
+        if (!matchedPlan) {
+          return reply.status(400).send({
+            error: 'InvalidPlanLibraryId',
+            message: 'Selected Plan Library entry does not exist or is inactive.',
+          });
+        }
+        planId = matchedPlan.id;
+      }
+
       const [[subdivision], [existingHome]] = await Promise.all([
         db.select().from(subdivisions).where(eq(subdivisions.code, subCode)).limit(1),
         db.select({ id: homes.id }).from(homes).where(eq(homes.homeCode, homeCode)).limit(1),
@@ -474,7 +579,6 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         });
       }
 
-      const planId = isValidUuid(d.planLibraryId) ? d.planLibraryId : null;
       const [activeCodes, planQtys] = await Promise.all([
         db
           .select()
@@ -487,6 +591,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
       ]);
 
       const planQtyMap = new Map(planQtys.map((q) => [q.costCode, q]));
+      const initialRevisionLabel = normalizedInitialUpload?.revisionLabel ?? 'Rev 1';
 
       const createdHome = await db.transaction(async (tx) => {
         const [insertedHome] = await tx
@@ -522,6 +627,21 @@ export async function registerHomesRoutes(app: FastifyInstance) {
             createdBy: isValidUuid(request.actor.userId) ? request.actor.userId : null,
           })
           .returning();
+
+        if (normalizedInitialUpload) {
+          await tx.insert(homePlanRevisions).values({
+            homeId: insertedHome!.id,
+            revisionLabel: normalizedInitialUpload.revisionLabel,
+            fileType: normalizedInitialUpload.fileType,
+            fileName: normalizedInitialUpload.fileName,
+            contentType: normalizedInitialUpload.contentType,
+            fileSizeBytes: normalizedInitialUpload.fileSizeBytes,
+            storageKey: normalizedInitialUpload.storageKey,
+            isRedline: normalizedInitialUpload.fileType === 'redlines',
+            notes: null,
+            uploadedBy: isValidUuid(request.actor.userId) ? request.actor.userId : null,
+          });
+        }
 
         const [insertedEstimate] = await tx
           .insert(estimates)
@@ -568,6 +688,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         ipAddress: request.ip,
         afterValues: {
           homeCode,
+          planLibraryId: planId,
           planName: d.planName,
           finishedSqFt: d.finishedSqFt,
           modelName: createdHome.modelName,
@@ -576,7 +697,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
       });
 
       return reply.status(201).send({
-        home: serializeDbHome(createdHome, subdivision.name, 'Rev 1', canSeeInternal),
+        home: serializeDbHome(createdHome, subdivision.name, initialRevisionLabel, canSeeInternal),
       });
     }
   );

@@ -12,6 +12,7 @@ import { registerAuthRoutes } from './routes/auth.js';
 import { registerDashboardRoutes } from './routes/dashboard.js';
 import { registerCostCodeRoutes } from './routes/cost-codes.js';
 import { registerHomesRoutes } from './routes/homes.js';
+import { registerPlanLibraryRoutes } from './routes/plan-library.js';
 import { registerSubcontractorRoutes } from './routes/subcontractors.js';
 import { registerEstimateRoutes } from './routes/estimates.js';
 import { registerQuoteRoutes } from './routes/quotes.js';
@@ -148,6 +149,7 @@ export async function buildApp() {
   await registerDashboardRoutes(app);
   await registerCostCodeRoutes(app);
   await registerHomesRoutes(app);
+  await registerPlanLibraryRoutes(app);
   await registerSubcontractorRoutes(app);
   await registerEstimateRoutes(app);
   await registerQuoteRoutes(app);

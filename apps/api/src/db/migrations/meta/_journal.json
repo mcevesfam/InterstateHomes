@@ -50,6 +50,13 @@
       "when": 1795590000000,
       "tag": "0006_compliance_doc_storage",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795600000000,
+      "tag": "0007_plan_library_details",
+      "breakpoints": true
     }
   ]
 }

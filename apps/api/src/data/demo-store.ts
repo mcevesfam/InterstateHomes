@@ -51,6 +51,7 @@ export interface DemoHome {
   subdivisionName: string;
   lot: string;
   address: string;
+  planLibraryId?: string | null;
   planName: string;
   elevation: string;
   garageHanding: string;
@@ -88,6 +89,33 @@ export interface DemoHomePlanRevision {
   notes: string | null;
   uploadedBy: string | null;
   uploadedAt: string;
+}
+
+export interface DemoPlanLibraryItem {
+  id: string;
+  planName: string;
+  modelName: string | null;
+  defaultElevation: string;
+  defaultGarageHanding: 'Left' | 'Right' | 'Detached' | 'N/A' | string;
+  baseFinishedSqFt: number;
+  baseGarageSqFt: number;
+  porchSqFt: number | null;
+  rearPorchSqFt: number | null;
+  bedrooms: number;
+  baths: number;
+  stories: number;
+  plateHeightFt: number;
+  roofPitch: string;
+  exteriorFinishMix: string;
+  defaultTakeoffMetrics: HomeTakeoffMetrics | null;
+  masterPlanFileName: string | null;
+  masterPlanStorageKey: string | null;
+  masterPlanContentType: string | null;
+  masterPlanFileSizeBytes: number | null;
+  notes: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface DemoSubcontractor {
@@ -704,6 +732,7 @@ export interface DemoStore {
   settings: SystemSettingsConfig;
   users: DemoUser[];
   userEmailAliases: DemoUserEmailAlias[];
+  planLibrary: DemoPlanLibraryItem[];
   homes: DemoHome[];
   homePlanRevisions: DemoHomePlanRevision[];
   subcontractors: DemoSubcontractor[];
@@ -780,6 +809,70 @@ export const demoStore: DemoStore = {
     },
   ],
   userEmailAliases: [],
+  planLibrary: [
+    {
+      id: 'plan-watchman',
+      planName: 'Watchman',
+      modelName: 'Watchman',
+      defaultElevation: 'Traditional',
+      defaultGarageHanding: 'Right',
+      baseFinishedSqFt: 1551,
+      baseGarageSqFt: 865,
+      porchSqFt: 220,
+      rearPorchSqFt: null,
+      bedrooms: 3,
+      baths: 2.0,
+      stories: 1,
+      plateHeightFt: 9,
+      roofPitch: '4:12',
+      exteriorFinishMix: 'Stucco + Stone',
+      defaultTakeoffMetrics: null,
+      masterPlanFileName: null,
+      masterPlanStorageKey: null,
+      masterPlanContentType: null,
+      masterPlanFileSizeBytes: null,
+      notes: 'Standard Watchman floor plan (seeded from LK 22 specs).',
+      active: true,
+      createdAt: '2026-11-01T00:00:00Z',
+      updatedAt: '2026-11-01T00:00:00Z',
+    },
+    {
+      id: 'plan-zion-2450',
+      planName: 'Zion 2450',
+      modelName: 'Zion 2450-MD',
+      defaultElevation: 'Modern Desert',
+      defaultGarageHanding: 'Right',
+      baseFinishedSqFt: 2450,
+      baseGarageSqFt: 720,
+      porchSqFt: 185,
+      rearPorchSqFt: 320,
+      bedrooms: 4,
+      baths: 3.0,
+      stories: 1,
+      plateHeightFt: 9,
+      roofPitch: '5:12',
+      exteriorFinishMix: 'Stucco + Stone',
+      defaultTakeoffMetrics: {
+        lvpSqFt: 1120,
+        carpetSqFt: 840,
+        bathCtopSqFt: 38,
+        cabinetCount: 28,
+        floorTileSqFt: 340,
+        kitchenCtopSqFt: 68,
+        plumbingFixtures: 14,
+        exteriorStoneSqFt: 410,
+        concreteFlatworkSqFt: 1850,
+      },
+      masterPlanFileName: null,
+      masterPlanStorageKey: null,
+      masterPlanContentType: null,
+      masterPlanFileSizeBytes: null,
+      notes: 'Standard Zion 2450 floor plan.',
+      active: true,
+      createdAt: '2026-11-01T00:00:00Z',
+      updatedAt: '2026-11-01T00:00:00Z',
+    },
+  ],
   homes: initialHomes,
   homePlanRevisions: [
     {

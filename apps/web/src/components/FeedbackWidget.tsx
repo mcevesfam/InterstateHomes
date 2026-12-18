@@ -20,6 +20,7 @@ import type {
   FeedbackChatResponse,
   FeedbackItemReporterDTO,
   FeedbackSeverity,
+  PageContext,
 } from '@interstate/shared';
 import { apiFetch } from '@/lib/api';
 import { useCurrentPageContext } from '@/lib/page-context';
@@ -52,6 +53,7 @@ export function FeedbackWidget() {
 
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'chat' | 'requests'>('chat');
+  const [lockedPageContext, setLockedPageContext] = useState<PageContext | null>(null);
   const [counts, setCounts] = useState(() => getTelemetryCounts());
   const [showSnapshotPreview, setShowSnapshotPreview] = useState(false);
 
@@ -199,10 +201,12 @@ export function FeedbackWidget() {
     };
   }, [open]);
 
+  const activePageContext = lockedPageContext ?? pageContext;
+
   const contextLabel = useMemo(() => {
-    const sec = pageContext.section || pageContext.pathname;
-    return pageContext.entityLabel ? `${sec} · ${pageContext.entityLabel}` : sec;
-  }, [pageContext]);
+    const sec = activePageContext.section || activePageContext.pathname;
+    return activePageContext.entityLabel ? `${sec} · ${activePageContext.entityLabel}` : sec;
+  }, [activePageContext]);
 
   const uploadScreenshotDataUrl = async (dataUrl: string) => {
     const res = await apiFetch<{ storageKey: string }>('/api/feedback/screenshot', {
@@ -216,6 +220,7 @@ export function FeedbackWidget() {
   };
 
   const handleCaptureScreenshot = async () => {
+    const contextAtCapture = pageContext;
     setCapturingShot(true);
     setChatError(null);
     try {
@@ -240,6 +245,7 @@ export function FeedbackWidget() {
         },
       });
       await uploadScreenshotDataUrl(dataUrl);
+      setLockedPageContext((prev) => prev ?? contextAtCapture);
     } catch (err) {
       setChatError(
         err instanceof Error
@@ -254,6 +260,7 @@ export function FeedbackWidget() {
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const contextAtUpload = pageContext;
     setCapturingShot(true);
     setChatError(null);
     try {
@@ -264,6 +271,7 @@ export function FeedbackWidget() {
         reader.readAsDataURL(file);
       });
       await uploadScreenshotDataUrl(dataUrl);
+      setLockedPageContext((prev) => prev ?? contextAtUpload);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'Failed to upload screenshot');
     } finally {
@@ -275,6 +283,11 @@ export function FeedbackWidget() {
   const handleSendChat = async (overrideText?: string) => {
     const text = (overrideText ?? inputText).trim();
     if (!text || sendingChat) return;
+
+    const effectivePageContext = lockedPageContext ?? pageContext;
+    if (!lockedPageContext) {
+      setLockedPageContext(pageContext);
+    }
 
     setChatError(null);
     setSubmittedTicket(null);
@@ -290,7 +303,7 @@ export function FeedbackWidget() {
         subCompanyId,
         body: JSON.stringify({
           messages: nextMessages,
-          pageContext,
+          pageContext: effectivePageContext,
           recentErrorsSummary: getRecentErrorsSummary() || undefined,
           screenshotStorageKey: screenshotStorageKey ?? undefined,
         }),
@@ -314,7 +327,7 @@ export function FeedbackWidget() {
   const handleSubmitTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
-    const finalTitle = title.trim() || `${pageContext.section || 'App'} feedback`;
+    const finalTitle = title.trim() || `${activePageContext.section || 'App'} feedback`;
     const finalDesc =
       description.trim() ||
       messages
@@ -341,7 +354,7 @@ export function FeedbackWidget() {
           severity,
           title: finalTitle,
           description: finalDesc,
-          pageContext,
+          pageContext: activePageContext,
           diagnosticSnapshot: snapshot,
           screenshotStorageKey,
           transcript: messages,
@@ -355,6 +368,7 @@ export function FeedbackWidget() {
       setDescription('');
       setScreenshotPreviewUrl(null);
       setScreenshotStorageKey(null);
+      setLockedPageContext(null);
       window.dispatchEvent(new Event('interstate:feedback-updated'));
       void loadMyRequests();
     } catch (err) {
@@ -373,6 +387,7 @@ export function FeedbackWidget() {
     setDescription('');
     setScreenshotPreviewUrl(null);
     setScreenshotStorageKey(null);
+    setLockedPageContext(null);
   };
 
   const snapshotPreview = useMemo(() => {
@@ -491,6 +506,23 @@ export function FeedbackWidget() {
                     )}
                   </button>
                 </div>
+                {lockedPageContext && lockedPageContext.pathname !== pageContext.pathname ? (
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2 py-1 rounded bg-[#F4F4F1] border border-[#E3E3DE] text-[11px]">
+                    <span className="text-[#3B3B38] truncate">
+                      Linked to{' '}
+                      <span className="font-semibold text-[#111111]">
+                        {lockedPageContext.section || lockedPageContext.pathname}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLockedPageContext(pageContext)}
+                      className="font-semibold text-[#8A5A00] hover:text-[#111111] hover:underline shrink-0 cursor-pointer"
+                    >
+                      Switch to {pageContext.section || pageContext.pathname}
+                    </button>
+                  </div>
+                ) : null}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#5F5F5A]">
                   <span>
                     {counts.errorCount + counts.failedRequestCount} errors · {counts.networkCount} API calls · {counts.breadcrumbCount} actions
@@ -530,7 +562,7 @@ export function FeedbackWidget() {
 
                 {showSnapshotPreview && snapshotPreview ? (
                   <div className="mt-1 p-2 rounded bg-[#111111] text-[#E3E3DE] text-[10px] font-mono max-h-28 overflow-auto space-y-1">
-                    <div>Path: {pageContext.pathname} ({role})</div>
+                    <div>Path: {activePageContext.pathname} ({role})</div>
                     <div>Recent Logs: {snapshotPreview.clientLogs.length} | Network: {snapshotPreview.networkEvents.length}</div>
                     {snapshotPreview.networkEvents.slice(-3).map((n, i) => (
                       <div key={i} className={n.ok ? 'text-[#9D9D97]' : 'text-[#FCA5A5]'}>
@@ -751,9 +783,15 @@ export function FeedbackWidget() {
                     <button
                       type="button"
                       onClick={() => {
+                        const effectivePageContext = lockedPageContext ?? pageContext;
+                        if (!lockedPageContext) {
+                          setLockedPageContext(pageContext);
+                        }
                         if (!title) {
                           const firstUser = messages.find((m) => m.senderType === 'user')?.body ?? '';
-                          setTitle(firstUser.slice(0, 72) || `${pageContext.section} feedback`);
+                          setTitle(
+                            firstUser.slice(0, 72) || `${effectivePageContext.section} feedback`
+                          );
                         }
                         if (!description) {
                           setDescription(

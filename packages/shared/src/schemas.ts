@@ -30,6 +30,44 @@ export const homeTakeoffMetricsSchema = z.object({
 });
 export type HomeTakeoffMetrics = z.infer<typeof homeTakeoffMetricsSchema>;
 
+export const HOME_PLAN_REVISION_FILE_TYPES = [
+  'plan_set',
+  'redlines',
+  'site_map',
+  'engineering',
+  'engineering_calcs',
+  'truss_design',
+  'specs',
+  'selections',
+  'soils_geotech',
+  'other',
+] as const;
+
+export const homePlanRevisionFileTypeSchema = z.enum(HOME_PLAN_REVISION_FILE_TYPES);
+export type HomePlanRevisionFileType = z.infer<typeof homePlanRevisionFileTypeSchema>;
+
+export const HOME_PLAN_REVISION_FILE_TYPE_LABELS: Record<HomePlanRevisionFileType, string> = {
+  plan_set: 'Plan Set',
+  redlines: 'Redlines',
+  site_map: 'Site Map / Plot Plan',
+  engineering: 'Engineering Plans',
+  engineering_calcs: 'Engineering Calcs',
+  truss_design: 'Truss Designs',
+  specs: 'Specs',
+  selections: 'Selections',
+  soils_geotech: 'Soils / Geotech',
+  other: 'Other Plan Doc',
+};
+
+export const initialPlanUploadSchema = z.object({
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().positive(),
+  storageKey: z.string().min(1).max(500),
+  fileType: homePlanRevisionFileTypeSchema.default('plan_set'),
+  revisionLabel: z.string().min(1).max(60).default('Initial Plan Set'),
+});
+
 export const createHomeSchema = z.object({
   subdivisionCode: z.string().min(2).max(10),
   lot: z.string().min(1).max(20),
@@ -55,6 +93,7 @@ export const createHomeSchema = z.object({
   porchSqFt: z.number().int().nonnegative().nullable().optional(),
   rearPorchSqFt: z.number().int().nonnegative().nullable().optional(),
   takeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
+  initialPlanUpload: initialPlanUploadSchema.nullable().optional(),
 });
 
 export const updateHomeSchema = z.object({
@@ -81,14 +120,96 @@ export const updateHomeSchema = z.object({
   takeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
 });
 
-export const homePlanRevisionFileTypeSchema = z.enum([
-  'plan_set',
-  'redlines',
-  'specs',
-  'selections',
-  'engineering',
-]);
-export type HomePlanRevisionFileType = z.infer<typeof homePlanRevisionFileTypeSchema>;
+export const planLibraryUploadUrlSchema = z.object({
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+  fileSizeBytes: z.number().int().positive(),
+  purpose: z.enum(['library', 'intake']).default('intake'),
+});
+
+export const createPlanLibrarySchema = z.object({
+  planName: z.string().min(1).max(120),
+  modelName: z.string().max(120).nullable().optional(),
+  defaultElevation: z.string().min(1).max(60).default('Standard'),
+  defaultGarageHanding: z.enum(['Left', 'Right', 'Detached', 'N/A']).default('Right'),
+  baseFinishedSqFt: z.number().int().positive(),
+  baseGarageSqFt: z.number().int().nonnegative().default(0),
+  porchSqFt: z.number().int().nonnegative().nullable().optional(),
+  rearPorchSqFt: z.number().int().nonnegative().nullable().optional(),
+  bedrooms: z.number().int().positive().default(3),
+  baths: z.number().positive().default(2.5),
+  stories: z.number().int().positive().default(1),
+  plateHeightFt: z.number().positive().default(9),
+  roofPitch: z.string().min(1).max(20).default('5:12'),
+  exteriorFinishMix: z.string().max(200).default('Stucco + Stone'),
+  defaultTakeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
+  masterPlanFileName: z.string().max(255).nullable().optional(),
+  masterPlanStorageKey: z.string().max(500).nullable().optional(),
+  masterPlanContentType: z.string().max(120).nullable().optional(),
+  masterPlanFileSizeBytes: z.number().int().nonnegative().nullable().optional(),
+  notes: z.string().max(2000).nullable().optional(),
+});
+
+export const updatePlanLibrarySchema = createPlanLibrarySchema.partial();
+
+export const extractPlanSpecsRequestSchema = z.object({
+  storageKey: z.string().min(1).max(500),
+  fileName: z.string().min(1).max(255),
+  contentType: z.string().min(1).max(120),
+});
+
+export const extractedPlanSpecsSchema = z.object({
+  planName: z.string().max(120).nullable().optional(),
+  modelName: z.string().max(120).nullable().optional(),
+  elevation: z.string().max(60).nullable().optional(),
+  garageHanding: z.enum(['Left', 'Right', 'Detached', 'N/A']).nullable().optional(),
+  finishedSqFt: z.number().nonnegative().nullable().optional(),
+  garageSqFt: z.number().nonnegative().nullable().optional(),
+  porchSqFt: z.number().nonnegative().nullable().optional(),
+  rearPorchSqFt: z.number().nonnegative().nullable().optional(),
+  bedrooms: z.number().nonnegative().nullable().optional(),
+  baths: z.number().nonnegative().nullable().optional(),
+  stories: z.number().nonnegative().nullable().optional(),
+  plateHeightFt: z.number().nonnegative().nullable().optional(),
+  roofPitch: z.string().max(20).nullable().optional(),
+  exteriorFinishMix: z.string().max(200).nullable().optional(),
+  lotAreaSqFt: z.number().nonnegative().nullable().optional(),
+  parcelNumber: z.string().max(64).nullable().optional(),
+  zoning: z.string().max(64).nullable().optional(),
+  takeoffMetrics: homeTakeoffMetricsSchema.nullable().optional(),
+  extractionSource: z.enum(['gemini', 'filename_fallback']),
+  notes: z.array(z.string()).default([]),
+});
+export type ExtractedPlanSpecs = z.infer<typeof extractedPlanSpecsSchema>;
+
+export interface PlanLibraryItemDTO {
+  id: string;
+  planName: string;
+  modelName: string | null;
+  defaultElevation: string;
+  defaultGarageHanding: 'Left' | 'Right' | 'Detached' | 'N/A' | string;
+  baseFinishedSqFt: number;
+  baseGarageSqFt: number;
+  porchSqFt: number | null;
+  rearPorchSqFt: number | null;
+  bedrooms: number;
+  baths: number;
+  stories: number;
+  plateHeightFt: number;
+  roofPitch: string;
+  exteriorFinishMix: string;
+  defaultTakeoffMetrics: HomeTakeoffMetrics | null;
+  masterPlanFileName: string | null;
+  masterPlanStorageKey: string | null;
+  masterPlanContentType: string | null;
+  masterPlanFileSizeBytes: number | null;
+  hasMasterPlanFile: boolean;
+  quantityCount: number;
+  notes: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export const createHomePlanRevisionSchema = z.object({
   revisionLabel: z.string().min(1).max(60),

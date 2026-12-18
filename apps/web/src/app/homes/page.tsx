@@ -2,10 +2,15 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { Eye, FolderOpen } from 'lucide-react';
 import {
   canAccess,
+  HOME_PLAN_REVISION_FILE_TYPES,
+  HOME_PLAN_REVISION_FILE_TYPE_LABELS,
+  type ExtractedPlanSpecs,
   type HomePlanRevisionFileType,
   type HomeTakeoffMetrics,
+  type PlanLibraryItemDTO,
 } from '@interstate/shared';
 import {
   apiFetch,
@@ -15,6 +20,16 @@ import {
 } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
 import { useRole } from '@/lib/role-context';
+import {
+  PlanLibraryModal,
+  PlanQuickViewModal,
+  type PlanQuickViewTarget,
+} from '@/components/PlanLibraryModal';
+import {
+  PlanIntakeAssistant,
+  type ExtractedFieldApplyKey,
+  type InitialPlanUploadState,
+} from '@/components/PlanIntakeAssistant';
 
 type GarageHanding = 'Left' | 'Right' | 'Detached' | 'N/A';
 
@@ -33,6 +48,7 @@ interface HomeItem {
   bedrooms: number;
   baths: number;
   stories: number;
+  plateHeightFt?: number;
   roofPitch: string;
   exteriorFinishMix: string;
   modelName: string | null;
@@ -78,6 +94,7 @@ interface HomeFormState {
   bedrooms: number;
   baths: number;
   stories: number;
+  plateHeightFt: number;
   roofPitch: string;
   exteriorFinishMix: string;
   modelName: string;
@@ -110,14 +127,6 @@ const TAKEOFF_METRIC_FIELDS: Array<{
   { key: 'cabinetCount', label: 'Cabinet Count', unit: 'ea' },
 ];
 
-const FILE_TYPE_LABELS: Record<HomePlanRevisionFileType, string> = {
-  plan_set: 'Plan Set',
-  redlines: 'Redlines',
-  specs: 'Specs',
-  selections: 'Selections',
-  engineering: 'Engineering',
-};
-
 const STAGE_PILLS: Record<string, { label: string; cls: string }> = {
   plan_intake: { label: 'Plan Intake', cls: 'bg-[#F4F4F1] text-[#3B3B38]' },
   estimating: { label: 'Estimating', cls: 'bg-[#DBEAFE] text-[#1E40AF]' },
@@ -148,6 +157,7 @@ function createDefaultFormState(): HomeFormState {
     bedrooms: 4,
     baths: 3,
     stories: 1,
+    plateHeightFt: 9,
     roofPitch: '5:12',
     exteriorFinishMix: 'Stucco + Stone',
     modelName: '',
@@ -181,6 +191,7 @@ function formStateFromHome(h: HomeItem): HomeFormState {
     bedrooms: h.bedrooms,
     baths: h.baths,
     stories: h.stories,
+    plateHeightFt: h.plateHeightFt ?? 9,
     roofPitch: h.roofPitch,
     exteriorFinishMix: h.exteriorFinishMix,
     modelName: h.modelName ?? '',
@@ -437,6 +448,12 @@ export default function HomesPage() {
   const [homes, setHomes] = useState<HomeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [planLibrary, setPlanLibrary] = useState<PlanLibraryItemDTO[]>([]);
+  const [planLibraryLoading, setPlanLibraryLoading] = useState(false);
+  const [showPlanLibraryModal, setShowPlanLibraryModal] = useState(false);
+  const [selectedPlanLibraryId, setSelectedPlanLibraryId] = useState<string>('');
+  const [initialPlanUpload, setInitialPlanUpload] = useState<InitialPlanUploadState | null>(null);
+  const [quickViewTarget, setQuickViewTarget] = useState<PlanQuickViewTarget | null>(null);
   const [showIntake, setShowIntake] = useState(false);
   const [intakeTakeoffExpanded, setIntakeTakeoffExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -459,6 +476,9 @@ export default function HomesPage() {
     text: string;
   } | null>(null);
   const [downloadingRevId, setDownloadingRevId] = useState<string | null>(null);
+  const [revCategoryFilter, setRevCategoryFilter] = useState<'all' | HomePlanRevisionFileType>(
+    'all'
+  );
 
   // Upload revision form state
   const [revLabel, setRevLabel] = useState('');
@@ -509,13 +529,37 @@ export default function HomesPage() {
     [role, subCompanyId]
   );
 
+  const loadPlanLibrary = useCallback(
+    async (isCancelled?: () => boolean) => {
+      setPlanLibraryLoading(true);
+      try {
+        const res = await apiFetch<{ plans: PlanLibraryItemDTO[] }>('/api/plan-library', {
+          role,
+          subCompanyId,
+        });
+        if (!isCancelled?.()) {
+          setPlanLibrary(res.plans ?? []);
+        }
+      } catch {
+        // Graceful fallback if plan library endpoint is unavailable
+        if (!isCancelled?.()) {
+          setPlanLibrary([]);
+        }
+      } finally {
+        if (!isCancelled?.()) setPlanLibraryLoading(false);
+      }
+    },
+    [role, subCompanyId]
+  );
+
   useEffect(() => {
     let cancelled = false;
     void loadHomes(() => cancelled);
+    void loadPlanLibrary(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [loadHomes]);
+  }, [loadHomes, loadPlanLibrary]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -549,6 +593,7 @@ export default function HomesPage() {
     setRevisions([]);
     setRevisionsNotice(null);
     setRevisionsError(null);
+    setRevCategoryFilter('all');
     setRevLabel('');
     setRevFileType('plan_set');
     setRevIsRedline(false);
@@ -556,6 +601,188 @@ export default function HomesPage() {
     setRevFile(null);
     setRevFileInputKey((k) => k + 1);
     void loadRevisions(home.id);
+  };
+
+  const resetIntakeState = () => {
+    setForm(createDefaultFormState());
+    setSelectedPlanLibraryId('');
+    setInitialPlanUpload(null);
+    setIntakeTakeoffExpanded(false);
+  };
+
+  const applyPlanToIntake = (plan: PlanLibraryItemDTO) => {
+    const validHanding: GarageHanding =
+      plan.defaultGarageHanding === 'Left' ||
+      plan.defaultGarageHanding === 'Right' ||
+      plan.defaultGarageHanding === 'Detached' ||
+      plan.defaultGarageHanding === 'N/A'
+        ? plan.defaultGarageHanding
+        : 'Right';
+    setSelectedPlanLibraryId(plan.id);
+    setForm((prev) => ({
+      ...prev,
+      planName: plan.planName,
+      modelName: plan.modelName ?? '',
+      elevation: plan.defaultElevation,
+      garageHanding: validHanding,
+      finishedSqFt: plan.baseFinishedSqFt,
+      garageSqFt: plan.baseGarageSqFt,
+      porchSqFt:
+        plan.porchSqFt !== null && plan.porchSqFt !== undefined ? String(plan.porchSqFt) : '',
+      rearPorchSqFt:
+        plan.rearPorchSqFt !== null && plan.rearPorchSqFt !== undefined
+          ? String(plan.rearPorchSqFt)
+          : '',
+      bedrooms: plan.bedrooms,
+      baths: plan.baths,
+      stories: plan.stories,
+      plateHeightFt: plan.plateHeightFt ?? 9,
+      roofPitch: plan.roofPitch,
+      exteriorFinishMix: plan.exteriorFinishMix,
+      takeoffMetrics: emptyTakeoffFormValues(plan.defaultTakeoffMetrics),
+    }));
+  };
+
+  const handleSelectStandardPlan = (planId: string) => {
+    setSelectedPlanLibraryId(planId);
+    if (!planId || planId === 'custom') return;
+    const matched = planLibrary.find((p) => p.id === planId);
+    if (matched) {
+      applyPlanToIntake(matched);
+    }
+  };
+
+  const applyExtractedToIntake = (
+    extracted: ExtractedPlanSpecs,
+    onlyField?: ExtractedFieldApplyKey
+  ) => {
+    const shouldApply = (key: ExtractedFieldApplyKey) => !onlyField || onlyField === key;
+    setForm((prev) => {
+      const next = { ...prev };
+      if (shouldApply('planName') && extracted.planName) {
+        next.planName = extracted.planName;
+      }
+      if (shouldApply('modelName') && extracted.modelName) {
+        next.modelName = extracted.modelName;
+      }
+      if (shouldApply('elevation') && extracted.elevation) {
+        next.elevation = extracted.elevation;
+      }
+      if (
+        shouldApply('garageHanding') &&
+        (extracted.garageHanding === 'Left' ||
+          extracted.garageHanding === 'Right' ||
+          extracted.garageHanding === 'Detached' ||
+          extracted.garageHanding === 'N/A')
+      ) {
+        next.garageHanding = extracted.garageHanding;
+      }
+      if (shouldApply('finishedSqFt') && extracted.finishedSqFt && extracted.finishedSqFt > 0) {
+        next.finishedSqFt = Math.round(extracted.finishedSqFt);
+      }
+      if (
+        shouldApply('garageSqFt') &&
+        extracted.garageSqFt !== null &&
+        extracted.garageSqFt !== undefined
+      ) {
+        next.garageSqFt = Math.round(extracted.garageSqFt);
+      }
+      if (
+        shouldApply('porchSqFt') &&
+        extracted.porchSqFt !== null &&
+        extracted.porchSqFt !== undefined
+      ) {
+        next.porchSqFt = String(Math.round(extracted.porchSqFt));
+      }
+      if (
+        shouldApply('rearPorchSqFt') &&
+        extracted.rearPorchSqFt !== null &&
+        extracted.rearPorchSqFt !== undefined
+      ) {
+        next.rearPorchSqFt = String(Math.round(extracted.rearPorchSqFt));
+      }
+      if (shouldApply('bedrooms') && extracted.bedrooms && extracted.bedrooms > 0) {
+        next.bedrooms = Math.round(extracted.bedrooms);
+      }
+      if (shouldApply('baths') && extracted.baths && extracted.baths > 0) {
+        next.baths = extracted.baths;
+      }
+      if (shouldApply('stories') && extracted.stories && extracted.stories > 0) {
+        next.stories = Math.round(extracted.stories);
+      }
+      if (shouldApply('plateHeightFt') && extracted.plateHeightFt && extracted.plateHeightFt > 0) {
+        next.plateHeightFt = extracted.plateHeightFt;
+      }
+      if (shouldApply('roofPitch') && extracted.roofPitch) {
+        next.roofPitch = extracted.roofPitch;
+      }
+      if (shouldApply('exteriorFinishMix') && extracted.exteriorFinishMix) {
+        next.exteriorFinishMix = extracted.exteriorFinishMix;
+      }
+      if (
+        shouldApply('lotAreaSqFt') &&
+        extracted.lotAreaSqFt !== null &&
+        extracted.lotAreaSqFt !== undefined
+      ) {
+        next.lotAreaSqFt = String(Math.round(extracted.lotAreaSqFt));
+      }
+      if (shouldApply('parcelNumber') && extracted.parcelNumber) {
+        next.parcelNumber = extracted.parcelNumber;
+      }
+      if (shouldApply('zoning') && extracted.zoning) {
+        next.zoning = extracted.zoning;
+      }
+      if (shouldApply('takeoffMetrics') && extracted.takeoffMetrics) {
+        const merged = { ...prev.takeoffMetrics };
+        for (const field of TAKEOFF_METRIC_FIELDS) {
+          const val = extracted.takeoffMetrics[field.key];
+          if (val !== undefined && val !== null && Number.isFinite(val)) {
+            merged[field.key] = String(val);
+          }
+        }
+        next.takeoffMetrics = merged;
+      }
+      return next;
+    });
+    if (onlyField === 'takeoffMetrics' && extracted.takeoffMetrics) {
+      setIntakeTakeoffExpanded(true);
+    }
+  };
+
+  const handleRevFileChange = (file: File | null) => {
+    setRevFile(file);
+    if (!file) return;
+
+    if (!revLabel.trim()) {
+      const stem = file.name
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[_]+/g, ' ')
+        .trim()
+        .slice(0, 60);
+      if (stem) {
+        setRevLabel(stem);
+      }
+    }
+
+    const lower = file.name.toLowerCase();
+    if (lower.includes('redline')) {
+      setRevFileType('redlines');
+      setRevIsRedline(true);
+    } else if (lower.includes('calc')) {
+      setRevFileType('engineering_calcs');
+    } else if (lower.includes('truss')) {
+      setRevFileType('truss_design');
+    } else if (lower.includes('site') || lower.includes('plot')) {
+      setRevFileType('site_map');
+    } else if (lower.includes('soil') || lower.includes('geo')) {
+      setRevFileType('soils_geotech');
+    } else if (lower.includes('spec')) {
+      setRevFileType('specs');
+    } else if (lower.includes('select')) {
+      setRevFileType('selections');
+    } else if (lower.includes('eng')) {
+      setRevFileType('engineering');
+    }
   };
 
   const openEditModal = (home: HomeItem) => {
@@ -583,8 +810,23 @@ export default function HomesPage() {
         bedrooms: form.bedrooms,
         baths: form.baths,
         stories: form.stories,
+        plateHeightFt: form.plateHeightFt,
         roofPitch: form.roofPitch,
         exteriorFinishMix: form.exteriorFinishMix,
+        planLibraryId:
+          selectedPlanLibraryId && selectedPlanLibraryId !== 'custom'
+            ? selectedPlanLibraryId
+            : undefined,
+        initialPlanUpload: initialPlanUpload
+          ? {
+              fileName: initialPlanUpload.fileName,
+              contentType: initialPlanUpload.contentType,
+              fileSizeBytes: initialPlanUpload.fileSizeBytes,
+              storageKey: initialPlanUpload.storageKey,
+              fileType: initialPlanUpload.fileType,
+              revisionLabel: initialPlanUpload.revisionLabel.trim() || 'Initial Plan Set',
+            }
+          : null,
         modelName: form.modelName.trim() || undefined,
         parcelNumber: form.parcelNumber.trim() || undefined,
         zoning: form.zoning.trim() || undefined,
@@ -609,8 +851,7 @@ export default function HomesPage() {
         text: `Created ${res.home.homeCode} and initialized all 81 estimate cost codes.`,
       });
       setShowIntake(false);
-      setForm(createDefaultFormState());
-      setIntakeTakeoffExpanded(false);
+      resetIntakeState();
       await loadHomes();
     } catch (err: unknown) {
       setFeedback({
@@ -639,6 +880,7 @@ export default function HomesPage() {
         bedrooms: editForm.bedrooms,
         baths: editForm.baths,
         stories: editForm.stories,
+        plateHeightFt: editForm.plateHeightFt,
         roofPitch: editForm.roofPitch,
         exteriorFinishMix: editForm.exteriorFinishMix,
         modelName: editForm.modelName.trim() || null,
@@ -806,13 +1048,30 @@ export default function HomesPage() {
           </p>
         </div>
         {canIntake ? (
-          <button
-            type="button"
-            onClick={() => setShowIntake((v) => !v)}
-            className="w-full sm:w-auto min-h-[44px] flex items-center justify-center px-4 py-2 rounded-md bg-[#FCAE1A] text-xs font-display font-bold text-[#111111] hover:bg-[#111111] hover:text-white active:bg-[#111111] active:text-white transition-colors cursor-pointer"
-          >
-            {showIntake ? 'Close Intake Form' : '+ New Plan Intake'}
-          </button>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => setShowPlanLibraryModal(true)}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>Standard Plans</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (showIntake) {
+                  setShowIntake(false);
+                  resetIntakeState();
+                } else {
+                  setShowIntake(true);
+                }
+              }}
+              className="w-full sm:w-auto min-h-[44px] flex items-center justify-center px-4 py-2 rounded-md bg-[#FCAE1A] text-xs font-display font-bold text-[#111111] hover:bg-[#111111] hover:text-white active:bg-[#111111] active:text-white transition-colors cursor-pointer"
+            >
+              {showIntake ? 'Close Intake Form' : '+ New Plan Intake'}
+            </button>
+          </div>
         ) : null}
       </div>
 
@@ -847,6 +1106,51 @@ export default function HomesPage() {
           onSubmit={handleSubmit}
           className="bg-white border border-[#E3E3DE] rounded-lg p-4 sm:p-5 grid grid-cols-1 md:grid-cols-3 gap-4"
         >
+          <PlanIntakeAssistant
+            plans={planLibrary}
+            selectedPlanId={selectedPlanLibraryId}
+            onSelectStandardPlan={handleSelectStandardPlan}
+            onManagePlans={() => setShowPlanLibraryModal(true)}
+            onViewMasterPdf={(plan) =>
+              setQuickViewTarget({
+                title: `${plan.planName} — Master Reference Plan`,
+                subtitle: plan.modelName ?? plan.defaultElevation,
+                badgeText: 'Master Plan',
+                downloadEndpoint: `/api/plan-library/${plan.id}/master-plan/download`,
+                fileName: plan.masterPlanFileName || `${plan.planName}.pdf`,
+                contentType: plan.masterPlanContentType,
+                fileSizeBytes: plan.masterPlanFileSizeBytes,
+              })
+            }
+            initialPlanUpload={initialPlanUpload}
+            onChangeInitialPlanUpload={setInitialPlanUpload}
+            currentFormValues={{
+              planName: form.planName,
+              modelName: form.modelName,
+              elevation: form.elevation,
+              garageHanding: form.garageHanding,
+              finishedSqFt: form.finishedSqFt,
+              garageSqFt: form.garageSqFt,
+              porchSqFt: form.porchSqFt,
+              rearPorchSqFt: form.rearPorchSqFt,
+              bedrooms: form.bedrooms,
+              baths: form.baths,
+              stories: form.stories,
+              plateHeightFt: form.plateHeightFt,
+              roofPitch: form.roofPitch,
+              exteriorFinishMix: form.exteriorFinishMix,
+              lotAreaSqFt: form.lotAreaSqFt,
+              parcelNumber: form.parcelNumber,
+              zoning: form.zoning,
+              takeoffMetrics: form.takeoffMetrics,
+            }}
+            onApplyExtractedField={(fieldKey, extracted) =>
+              applyExtractedToIntake(extracted, fieldKey)
+            }
+            onApplyAllExtracted={(extracted) => applyExtractedToIntake(extracted)}
+            role={role}
+            subCompanyId={subCompanyId}
+          />
           <div>
             <label className="block text-xs font-semibold text-[#111111] mb-1">Subdivision</label>
             <select
@@ -981,14 +1285,31 @@ export default function HomesPage() {
             </div>
           </div>
           <div>
-            <label className="block text-xs font-semibold text-[#111111] mb-1">Roof Pitch</label>
-            <input
-              required
-              placeholder="e.g. 5:12"
-              value={form.roofPitch}
-              onChange={(e) => setForm({ ...form, roofPitch: e.target.value })}
-              className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
-            />
+            <label className="block text-xs font-semibold text-[#111111] mb-1">
+              Plate Height (ft) / Roof Pitch
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                min={7}
+                max={24}
+                step={0.5}
+                required
+                aria-label="Plate Height (ft)"
+                placeholder="9"
+                value={form.plateHeightFt}
+                onChange={(e) => setForm({ ...form, plateHeightFt: Number(e.target.value) })}
+                className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
+              />
+              <input
+                required
+                aria-label="Roof Pitch"
+                placeholder="e.g. 5:12"
+                value={form.roofPitch}
+                onChange={(e) => setForm({ ...form, roofPitch: e.target.value })}
+                className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+              />
+            </div>
           </div>
           <div className="md:col-span-3">
             <label className="block text-xs font-semibold text-[#111111] mb-1">
@@ -1010,11 +1331,21 @@ export default function HomesPage() {
             setTakeoffExpanded={setIntakeTakeoffExpanded}
           />
 
-          <div className="md:col-span-3 flex justify-end gap-2 pt-2">
+          <div className="md:col-span-3 flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowIntake(false);
+                resetIntakeState();
+              }}
+              className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-md border border-[#E3E3DE] text-xs font-display font-semibold text-[#3B3B38] hover:bg-[#F4F4F1] cursor-pointer"
+            >
+              Cancel
+            </button>
             <button
               type="submit"
               disabled={submitting}
-              className="w-full md:w-auto min-h-[44px] flex items-center justify-center px-5 py-2.5 rounded-md bg-[#111111] text-white text-xs font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors cursor-pointer"
+              className="w-full sm:w-auto min-h-[44px] flex items-center justify-center px-5 py-2.5 rounded-md bg-[#111111] text-white text-xs font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors cursor-pointer"
             >
               {submitting ? 'Saving...' : 'Create Home & Start Estimate'}
             </button>
@@ -1451,13 +1782,31 @@ export default function HomesPage() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[#111111] mb-1">Roof Pitch</label>
-                <input
-                  required
-                  value={editForm.roofPitch}
-                  onChange={(e) => setEditForm((prev) => ({ ...prev, roofPitch: e.target.value }))}
-                  className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
-                />
+                <label className="block text-xs font-semibold text-[#111111] mb-1">
+                  Plate Height (ft) / Roof Pitch
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={7}
+                    max={24}
+                    step={0.5}
+                    required
+                    aria-label="Edit Plate Height (ft)"
+                    value={editForm.plateHeightFt}
+                    onChange={(e) =>
+                      setEditForm((prev) => ({ ...prev, plateHeightFt: Number(e.target.value) }))
+                    }
+                    className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111] tabular-nums"
+                  />
+                  <input
+                    required
+                    aria-label="Edit Roof Pitch"
+                    value={editForm.roofPitch}
+                    onChange={(e) => setEditForm((prev) => ({ ...prev, roofPitch: e.target.value }))}
+                    className="w-full min-h-[44px] border border-[#E3E3DE] rounded-md px-3 py-2 text-base sm:text-sm text-[#111111]"
+                  />
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#111111] mb-1">
@@ -1581,11 +1930,11 @@ export default function HomesPage() {
                         }}
                         className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] bg-white rounded-md px-3 py-1.5 text-base sm:text-sm text-[#111111]"
                       >
-                        <option value="plan_set">Plan Set</option>
-                        <option value="redlines">Redlines</option>
-                        <option value="specs">Specs</option>
-                        <option value="selections">Selections</option>
-                        <option value="engineering">Engineering</option>
+                        {HOME_PLAN_REVISION_FILE_TYPES.map((ft) => (
+                          <option key={ft} value={ft}>
+                            {HOME_PLAN_REVISION_FILE_TYPE_LABELS[ft]}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
@@ -1615,7 +1964,7 @@ export default function HomesPage() {
                       type="file"
                       required
                       accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
-                      onChange={(e) => setRevFile(e.target.files?.[0] ?? null)}
+                      onChange={(e) => handleRevFileChange(e.target.files?.[0] ?? null)}
                       className="w-full text-xs text-[#3B3B38] file:mr-3 file:py-2 file:px-3 file:rounded-md file:border file:border-[#E3E3DE] file:bg-white file:text-xs file:font-semibold file:text-[#111111] hover:file:bg-[#F4F4F1] cursor-pointer"
                     />
                   </div>
@@ -1650,6 +1999,41 @@ export default function HomesPage() {
                   Uploaded Revisions ({revisions.length})
                 </div>
 
+                {revisions.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setRevCategoryFilter('all')}
+                      className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                        revCategoryFilter === 'all'
+                          ? 'bg-[#111111] text-white border-[#111111]'
+                          : 'bg-white text-[#3B3B38] border-[#E3E3DE] hover:bg-[#F4F4F1]'
+                      }`}
+                    >
+                      All ({revisions.length})
+                    </button>
+                    {HOME_PLAN_REVISION_FILE_TYPES.map((ft) => {
+                      const count = revisions.filter((r) => r.fileType === ft).length;
+                      if (count === 0) return null;
+                      const active = revCategoryFilter === ft;
+                      return (
+                        <button
+                          key={ft}
+                          type="button"
+                          onClick={() => setRevCategoryFilter(ft)}
+                          className={`min-h-[36px] px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#111111] text-white border-[#111111]'
+                              : 'bg-white text-[#3B3B38] border-[#E3E3DE] hover:bg-[#F4F4F1]'
+                          }`}
+                        >
+                          {HOME_PLAN_REVISION_FILE_TYPE_LABELS[ft]} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
                 {revisionsLoading ? (
                   <div className="border border-[#E3E3DE] rounded-lg px-4 py-8 text-center text-xs text-[#5F5F5A]">
                     Loading plan revisions…
@@ -1664,49 +2048,87 @@ export default function HomesPage() {
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {revisions.map((rev) => (
-                      <div
-                        key={rev.id}
-                        className="border border-[#E3E3DE] rounded-lg p-3.5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-display font-bold text-sm text-[#111111]">
-                              {rev.revisionLabel}
-                            </span>
-                            <span className="inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#3B3B38]">
-                              {FILE_TYPE_LABELS[rev.fileType] ?? rev.fileType}
-                            </span>
-                            {rev.isRedline ? (
-                              <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#FEF2F2] text-[#991B1B] border border-[#FECACA]">
-                                Redline
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className="text-xs font-medium text-[#3B3B38] break-all">
-                            {rev.fileName}
-                          </div>
-                          <div className="text-[11px] text-[#5F5F5A] tabular-nums">
-                            {formatFileSize(rev.fileSizeBytes)} · Uploaded{' '}
-                            {formatTimestamp(rev.uploadedAt)}
-                          </div>
-                          {rev.notes ? (
-                            <p className="text-xs text-[#5F5F5A] pt-0.5 break-words">
-                              {rev.notes}
-                            </p>
-                          ) : null}
-                        </div>
+                    {revisions
+                      .filter(
+                        (rev) =>
+                          revCategoryFilter === 'all' || rev.fileType === revCategoryFilter
+                      )
+                      .map((rev) => {
+                        const openRevQuickView = () =>
+                          setQuickViewTarget({
+                            title: `${revisionsHome.homeCode} — ${rev.revisionLabel}`,
+                            subtitle:
+                              HOME_PLAN_REVISION_FILE_TYPE_LABELS[rev.fileType] ?? rev.fileType,
+                            badgeText: rev.isRedline ? 'Redline' : undefined,
+                            badgeCls: rev.isRedline
+                              ? 'bg-[#FEF2F2] text-[#991B1B]'
+                              : undefined,
+                            downloadEndpoint: `/api/homes/${revisionsHome.id}/revisions/${rev.id}/download`,
+                            fileName: rev.fileName,
+                            contentType: rev.contentType,
+                            fileSizeBytes: rev.fileSizeBytes,
+                          });
 
-                        <button
-                          type="button"
-                          disabled={downloadingRevId === rev.id}
-                          onClick={() => void handleDownloadRevision(rev)}
-                          className="shrink-0 w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3.5 py-2 rounded-md border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
-                        >
-                          {downloadingRevId === rev.id ? 'Preparing...' : 'Download'}
-                        </button>
-                      </div>
-                    ))}
+                        return (
+                          <div
+                            key={rev.id}
+                            className="border border-[#E3E3DE] rounded-lg p-3.5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-display font-bold text-sm text-[#111111]">
+                                  {rev.revisionLabel}
+                                </span>
+                                <span className="inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#3B3B38]">
+                                  {HOME_PLAN_REVISION_FILE_TYPE_LABELS[rev.fileType] ?? rev.fileType}
+                                </span>
+                                {rev.isRedline ? (
+                                  <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#FEF2F2] text-[#991B1B] border border-[#FECACA]">
+                                    Redline
+                                  </span>
+                                ) : null}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={openRevQuickView}
+                                className="inline-flex items-center gap-1.5 text-left text-xs font-medium text-[#111111] hover:underline hover:text-[#8A5A00] break-all cursor-pointer max-w-full"
+                                title={`Quick view ${rev.fileName}`}
+                              >
+                                <Eye className="w-3.5 h-3.5 shrink-0 text-[#8A5A00]" />
+                                <span className="break-all">{rev.fileName}</span>
+                              </button>
+                              <div className="text-[11px] text-[#5F5F5A] tabular-nums">
+                                {formatFileSize(rev.fileSizeBytes)} · Uploaded{' '}
+                                {formatTimestamp(rev.uploadedAt)}
+                              </div>
+                              {rev.notes ? (
+                                <p className="text-xs text-[#5F5F5A] pt-0.5 break-words">
+                                  {rev.notes}
+                                </p>
+                              ) : null}
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={openRevQuickView}
+                                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#E3E3DE] bg-[#F4F4F1] text-xs font-display font-semibold text-[#111111] hover:bg-[#E3E3DE] transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5 text-[#8A5A00]" />
+                                <span>Quick View</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={downloadingRevId === rev.id}
+                                onClick={() => void handleDownloadRevision(rev)}
+                                className="min-h-[44px] sm:min-h-[36px] px-3.5 py-2 rounded-md border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
+                              >
+                                {downloadingRevId === rev.id ? 'Preparing...' : 'Download'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
                 )}
               </div>
@@ -1714,6 +2136,31 @@ export default function HomesPage() {
           </div>
         </div>
       ) : null}
+
+      <PlanLibraryModal
+        isOpen={showPlanLibraryModal}
+        onClose={() => setShowPlanLibraryModal(false)}
+        plans={planLibrary}
+        loading={planLibraryLoading}
+        role={role}
+        subCompanyId={subCompanyId}
+        onPlansChanged={() => loadPlanLibrary()}
+        onSelectPlan={
+          canIntake
+            ? (plan) => {
+                setShowIntake(true);
+                applyPlanToIntake(plan);
+              }
+            : undefined
+        }
+      />
+
+      <PlanQuickViewModal
+        target={quickViewTarget}
+        role={role}
+        subCompanyId={subCompanyId}
+        onClose={() => setQuickViewTarget(null)}
+      />
     </div>
   );
 }
