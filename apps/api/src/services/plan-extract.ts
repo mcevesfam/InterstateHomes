@@ -82,6 +82,19 @@ const PLAN_SPECS_RESPONSE_SCHEMA: Schema = {
   },
 };
 
+const VALID_GARAGE_HANDINGS = new Set(['Left', 'Right', 'Detached', 'N/A']);
+
+function clampOptionalString(val: unknown, maxLen: number): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLen);
+}
+
+function sanitizeOptionalNumber(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : null;
+}
+
 function sanitizeTakeoffMetrics(raw: unknown): Record<string, number> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -219,19 +232,38 @@ export async function extractPlanSpecsFromBuffer(input: {
 
     const parsedJson = JSON.parse(rawText) as Record<string, unknown>;
     const normalizedNotes = Array.isArray(parsedJson.notes)
-      ? parsedJson.notes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+      ? parsedJson.notes
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .map((n) => n.trim().slice(0, 500))
       : [];
 
+    const rawHanding = clampOptionalString(parsedJson.garageHanding, 20);
+
     return extractedPlanSpecsSchema.parse({
-      ...parsedJson,
+      planName: clampOptionalString(parsedJson.planName, 120),
+      modelName: clampOptionalString(parsedJson.modelName, 120),
+      elevation: clampOptionalString(parsedJson.elevation, 60),
+      garageHanding: rawHanding && VALID_GARAGE_HANDINGS.has(rawHanding) ? rawHanding : null,
+      finishedSqFt: sanitizeOptionalNumber(parsedJson.finishedSqFt),
+      garageSqFt: sanitizeOptionalNumber(parsedJson.garageSqFt),
+      porchSqFt: sanitizeOptionalNumber(parsedJson.porchSqFt),
+      rearPorchSqFt: sanitizeOptionalNumber(parsedJson.rearPorchSqFt),
+      bedrooms: sanitizeOptionalNumber(parsedJson.bedrooms),
+      baths: sanitizeOptionalNumber(parsedJson.baths),
+      stories: sanitizeOptionalNumber(parsedJson.stories),
+      plateHeightFt: sanitizeOptionalNumber(parsedJson.plateHeightFt),
+      roofPitch: clampOptionalString(parsedJson.roofPitch, 20),
+      exteriorFinishMix: clampOptionalString(parsedJson.exteriorFinishMix, 200),
+      lotAreaSqFt: sanitizeOptionalNumber(parsedJson.lotAreaSqFt),
+      parcelNumber: clampOptionalString(parsedJson.parcelNumber, 64),
+      zoning: clampOptionalString(parsedJson.zoning, 64),
       takeoffMetrics: sanitizeTakeoffMetrics(parsedJson.takeoffMetrics),
       extractionSource: 'gemini',
       notes: normalizedNotes,
     });
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : 'Gemini request failed';
+  } catch {
     return buildFilenameFallback(input.fileName, knownPlanNames, [
-      `Gemini extraction failed (${reason.slice(0, 140)}); fell back to filename matching.`,
+      'AI sheet reading encountered an error; fell back to filename matching. Verify fields manually.',
     ]);
   }
 }

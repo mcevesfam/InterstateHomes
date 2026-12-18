@@ -148,6 +148,47 @@ describe('Plan Library, AI Extraction & Intake Attachment API', () => {
     expect(patchRes.json().plan.baseFinishedSqFt).toBe(2740);
     expect(patchRes.json().plan.roofPitch).toBe('6:12');
 
+    // Attach valid master plan PDF then ensure omitting masterPlanStorageKey still validates mutated attachment fields
+    const attachMasterRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/plan-library/${createdPlan.id}`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        masterPlanStorageKey: 'plan-library/master-rc-2700.pdf',
+        masterPlanFileName: 'RC-2700-Master.pdf',
+        masterPlanContentType: 'application/pdf',
+        masterPlanFileSizeBytes: SAMPLE_PDF_BYTES.length,
+      },
+    });
+    expect(attachMasterRes.statusCode).toBe(200);
+    expect(attachMasterRes.json().plan.hasMasterPlanFile).toBe(true);
+
+    const badMimePatchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/plan-library/${createdPlan.id}`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        masterPlanContentType: 'text/html',
+      },
+    });
+    expect(badMimePatchRes.statusCode).toBe(400);
+    expect(badMimePatchRes.json().error).toBe('UnsupportedMediaType');
+
+    // Clear master plan attachment before checking NoMasterPlanAttached
+    const clearMasterRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/plan-library/${createdPlan.id}`,
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        masterPlanStorageKey: null,
+        masterPlanFileName: null,
+        masterPlanContentType: null,
+        masterPlanFileSizeBytes: null,
+      },
+    });
+    expect(clearMasterRes.statusCode).toBe(200);
+    expect(clearMasterRes.json().plan.hasMasterPlanFile).toBe(false);
+
     // Master plan download when none attached -> 404 NoMasterPlanAttached
     const noMasterDl = await app.inject({
       method: 'GET',
@@ -270,6 +311,25 @@ describe('Plan Library, AI Extraction & Intake Attachment API', () => {
       },
     });
     expect(badMimeExtract.statusCode).toBe(400);
+
+    // Oversized (>20 MB) object in storage -> 413 PayloadTooLarge before extraction
+    const oversizedKey = 'plan-intake/oversized-plan.pdf';
+    mockBufferStore.set(oversizedKey, {
+      buffer: Buffer.alloc(20 * 1024 * 1024 + 1, 0x25),
+      contentType: 'application/pdf',
+    });
+    const oversizedExtract = await app.inject({
+      method: 'POST',
+      url: '/api/plan-library/extract',
+      headers: { 'x-demo-role': 'estimator_approver' },
+      payload: {
+        storageKey: oversizedKey,
+        fileName: 'Huge-Plan.pdf',
+        contentType: 'application/pdf',
+      },
+    });
+    expect(oversizedExtract.statusCode).toBe(413);
+    expect(oversizedExtract.json().error).toBe('PayloadTooLarge');
 
     await app.close();
   });

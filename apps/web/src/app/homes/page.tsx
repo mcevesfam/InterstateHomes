@@ -490,6 +490,7 @@ export default function HomesPage() {
   const [uploadingRev, setUploadingRev] = useState(false);
 
   const canIntake = canAccess(role, 'plans:intake');
+  const canReadPlanLibrary = canAccess(role, 'plans:intake') || canAccess(role, 'budgets:view');
   const canViewInternalFinancials = canAccess(role, 'financials:view_internal');
   const canBuildEstimates = canAccess(role, 'estimates:build');
 
@@ -531,6 +532,13 @@ export default function HomesPage() {
 
   const loadPlanLibrary = useCallback(
     async (isCancelled?: () => boolean) => {
+      if (!canReadPlanLibrary) {
+        if (!isCancelled?.()) {
+          setPlanLibrary([]);
+          setPlanLibraryLoading(false);
+        }
+        return;
+      }
       setPlanLibraryLoading(true);
       try {
         const res = await apiFetch<{ plans: PlanLibraryItemDTO[] }>('/api/plan-library', {
@@ -549,7 +557,7 @@ export default function HomesPage() {
         if (!isCancelled?.()) setPlanLibraryLoading(false);
       }
     },
-    [role, subCompanyId]
+    [canReadPlanLibrary, role, subCompanyId]
   );
 
   useEffect(() => {

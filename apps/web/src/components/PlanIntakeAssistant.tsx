@@ -23,6 +23,7 @@ import {
 import { apiFetch, uploadFileToPresignedUrl } from '@/lib/api';
 import {
   formatPlanFileSize,
+  MAX_PLAN_EXTRACT_BYTES,
   resolvePlanMimeType,
 } from '@/components/PlanLibraryModal';
 
@@ -242,6 +243,7 @@ export function PlanIntakeAssistant({
 }) {
   const [uploadStage, setUploadStage] = useState<'idle' | 'uploading' | 'extracting'>('idle');
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [extracted, setExtracted] = useState<ExtractedPlanSpecs | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -249,6 +251,7 @@ export function PlanIntakeAssistant({
     if (!initialPlanUpload) {
       setExtracted(null);
       setUploadError(null);
+      setUploadNotice(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   }, [initialPlanUpload]);
@@ -275,6 +278,7 @@ export function PlanIntakeAssistant({
     }
 
     setUploadError(null);
+    setUploadNotice(null);
     setUploadStage('uploading');
     try {
       const uploadMeta = await apiFetch<{
@@ -307,6 +311,14 @@ export function PlanIntakeAssistant({
         fileType: 'plan_set',
         revisionLabel: 'Initial Plan Set',
       });
+
+      if (file.size > MAX_PLAN_EXTRACT_BYTES) {
+        setExtracted(null);
+        setUploadNotice(
+          `Staged "${file.name}" (${formatPlanFileSize(file.size)}). Files over 20 MB are attached without automatic sheet extraction.`
+        );
+        return;
+      }
 
       setUploadStage('extracting');
       const extractRes = await apiFetch<{ extracted: ExtractedPlanSpecs }>(
@@ -441,6 +453,15 @@ export function PlanIntakeAssistant({
             className="rounded-md bg-[#FEF2F2] border border-[#FECACA] px-3 py-2 text-xs text-[#991B1B] break-words"
           >
             {uploadError}
+          </div>
+        ) : null}
+
+        {uploadNotice ? (
+          <div
+            role="status"
+            className="rounded-md bg-[#FEF3C7]/70 border border-[#F59E0B]/50 px-3 py-2 text-xs text-[#8A5A00] break-words"
+          >
+            {uploadNotice}
           </div>
         ) : null}
 

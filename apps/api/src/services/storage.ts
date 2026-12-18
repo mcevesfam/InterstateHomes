@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Storage } from '@google-cloud/storage';
 
@@ -235,21 +235,39 @@ export async function uploadBufferToStorage(
   return { provider: 'mock', storageKey };
 }
 
+export class StorageObjectTooLargeError extends Error {
+  readonly sizeBytes: number;
+  readonly maxBytes: number;
+
+  constructor(sizeBytes: number, maxBytes: number) {
+    super(`Stored file (${sizeBytes} bytes) exceeds maximum allowed size of ${maxBytes} bytes.`);
+    this.name = 'StorageObjectTooLargeError';
+    this.sizeBytes = sizeBytes;
+    this.maxBytes = maxBytes;
+  }
+}
+
 export async function downloadBufferFromStorage(
-  storageKey: string
+  storageKey: string,
+  opts?: { maxBytes?: number }
 ): Promise<{ buffer: Buffer; contentType: string } | null> {
   const gcs = getGcsStorage();
   if (gcs) {
     try {
       const file = gcs.bucket(process.env.GCS_BUCKET!).file(storageKey);
-      const [buffer] = await file.download();
       const [meta] = await file.getMetadata();
+      const sizeBytes = meta.size !== undefined ? Number(meta.size) : NaN;
+      if (opts?.maxBytes !== undefined && Number.isFinite(sizeBytes) && sizeBytes > opts.maxBytes) {
+        throw new StorageObjectTooLargeError(sizeBytes, opts.maxBytes);
+      }
+      const [buffer] = await file.download();
       return {
         buffer,
         contentType:
           typeof meta.contentType === 'string' ? meta.contentType : 'image/png',
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof StorageObjectTooLargeError) throw err;
       return null;
     }
   }
@@ -257,25 +275,47 @@ export async function downloadBufferFromStorage(
   const client = getS3Client();
   if (client) {
     try {
+      if (opts?.maxBytes !== undefined) {
+        const head = await client.send(
+          new HeadObjectCommand({
+            Bucket: process.env.S3_BUCKET!,
+            Key: storageKey,
+          })
+        );
+        if (head.ContentLength !== undefined && head.ContentLength > opts.maxBytes) {
+          throw new StorageObjectTooLargeError(head.ContentLength, opts.maxBytes);
+        }
+      }
       const res = await client.send(
         new GetObjectCommand({
           Bucket: process.env.S3_BUCKET!,
           Key: storageKey,
         })
       );
+      if (
+        opts?.maxBytes !== undefined &&
+        res.ContentLength !== undefined &&
+        res.ContentLength > opts.maxBytes
+      ) {
+        throw new StorageObjectTooLargeError(res.ContentLength, opts.maxBytes);
+      }
       if (!res.Body) return null;
       const bytes = await res.Body.transformToByteArray();
       return {
         buffer: Buffer.from(bytes),
         contentType: res.ContentType ?? 'image/png',
       };
-    } catch {
+    } catch (err) {
+      if (err instanceof StorageObjectTooLargeError) throw err;
       return null;
     }
   }
 
   const mockEntry = mockBufferStore.get(storageKey);
   if (!mockEntry) return null;
+  if (opts?.maxBytes !== undefined && mockEntry.buffer.byteLength > opts.maxBytes) {
+    throw new StorageObjectTooLargeError(mockEntry.buffer.byteLength, opts.maxBytes);
+  }
   return {
     buffer: mockEntry.buffer,
     contentType: mockEntry.contentType,

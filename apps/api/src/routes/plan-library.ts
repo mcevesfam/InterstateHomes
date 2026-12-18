@@ -18,6 +18,7 @@ import { isUsingDemoStore, requirePermission } from '../security/auth-plugin.js'
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
 import { extractPlanSpecsFromBuffer } from '../services/plan-extract.js';
 import {
+  StorageObjectTooLargeError,
   downloadBufferFromStorage,
   getPresignedDownloadUrl,
   getPresignedUploadUrl,
@@ -418,8 +419,12 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
           d.masterPlanFileSizeBytes !== undefined
             ? d.masterPlanFileSizeBytes
             : existing.masterPlanFileSizeBytes;
+        const hasAttachmentField =
+          d.masterPlanStorageKey !== undefined ||
+          d.masterPlanContentType !== undefined ||
+          d.masterPlanFileSizeBytes !== undefined;
 
-        if (d.masterPlanStorageKey !== undefined && nextStorageKey) {
+        if (nextStorageKey && hasAttachmentField) {
           const attachmentCheck = await validateMasterPlanAttachment(reply, {
             storageKey: nextStorageKey,
             contentType: nextContentType,
@@ -533,8 +538,12 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
         d.masterPlanFileSizeBytes !== undefined
           ? d.masterPlanFileSizeBytes
           : existing.masterPlanFileSizeBytes;
+      const hasAttachmentField =
+        d.masterPlanStorageKey !== undefined ||
+        d.masterPlanContentType !== undefined ||
+        d.masterPlanFileSizeBytes !== undefined;
 
-      if (d.masterPlanStorageKey !== undefined && nextStorageKey) {
+      if (nextStorageKey && hasAttachmentField) {
         const attachmentCheck = await validateMasterPlanAttachment(reply, {
           storageKey: nextStorageKey,
           contentType: nextContentType,
@@ -839,7 +848,18 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
         });
       }
 
-      const stored = await downloadBufferFromStorage(storageKey);
+      let stored: { buffer: Buffer; contentType: string } | null;
+      try {
+        stored = await downloadBufferFromStorage(storageKey, { maxBytes: MAX_EXTRACT_BYTES });
+      } catch (err) {
+        if (err instanceof StorageObjectTooLargeError) {
+          return reply.status(413).send({
+            error: 'PayloadTooLarge',
+            message: 'Extraction is limited to files up to 20 MB.',
+          });
+        }
+        throw err;
+      }
       if (!stored) {
         return reply.status(404).send({
           error: 'UploadedFileNotFound',
@@ -850,7 +870,7 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
       if (stored.buffer.byteLength > MAX_EXTRACT_BYTES) {
         return reply.status(413).send({
           error: 'PayloadTooLarge',
-          message: 'Plan spec extraction supports files up to 20 MB.',
+          message: 'Extraction is limited to files up to 20 MB.',
         });
       }
 

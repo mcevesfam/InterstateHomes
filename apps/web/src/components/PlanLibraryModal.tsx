@@ -23,6 +23,8 @@ import { apiFetch, uploadFileToPresignedUrl } from '@/lib/api';
 
 type GarageHanding = 'Left' | 'Right' | 'Detached' | 'N/A';
 
+export const MAX_PLAN_EXTRACT_BYTES = 20 * 1024 * 1024;
+
 export function resolvePlanMimeType(file: File): string {
   const normalized = file.type.split(';')[0]?.trim().toLowerCase();
   if (normalized) return normalized;
@@ -522,7 +524,10 @@ export function PlanLibraryModal({
       }));
       setNotice({
         type: 'ok',
-        text: `Uploaded master plan "${file.name}". You can now click "Auto-Fill Fields from PDF" or save the plan.`,
+        text:
+          file.size > MAX_PLAN_EXTRACT_BYTES
+            ? `Uploaded master plan "${file.name}" (${formatPlanFileSize(file.size)}). Files over 20 MB are staged without automatic sheet extraction.`
+            : `Uploaded master plan "${file.name}". You can now click "Auto-Fill Fields from PDF" or save the plan.`,
       });
     } catch (err: unknown) {
       setNotice({
@@ -537,6 +542,16 @@ export function PlanLibraryModal({
 
   const handleAutoFillFromPdf = async () => {
     if (!form.masterPlanStorageKey || !form.masterPlanFileName || !form.masterPlanContentType) {
+      return;
+    }
+    if (
+      form.masterPlanFileSizeBytes !== null &&
+      form.masterPlanFileSizeBytes > MAX_PLAN_EXTRACT_BYTES
+    ) {
+      setNotice({
+        type: 'ok',
+        text: 'Automatic sheet extraction is skipped for files over 20 MB. Your master plan PDF remains staged.',
+      });
       return;
     }
     setExtracting(true);
@@ -935,12 +950,30 @@ export function PlanLibraryModal({
                     {form.masterPlanStorageKey ? (
                       <button
                         type="button"
-                        disabled={extracting || uploadingMaster}
+                        disabled={
+                          extracting ||
+                          uploadingMaster ||
+                          (form.masterPlanFileSizeBytes !== null &&
+                            form.masterPlanFileSizeBytes > MAX_PLAN_EXTRACT_BYTES)
+                        }
+                        title={
+                          form.masterPlanFileSizeBytes !== null &&
+                          form.masterPlanFileSizeBytes > MAX_PLAN_EXTRACT_BYTES
+                            ? 'Automatic sheet extraction is limited to files up to 20 MB'
+                            : undefined
+                        }
                         onClick={() => void handleAutoFillFromPdf()}
                         className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#111111] text-white text-xs font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors cursor-pointer shrink-0"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
-                        <span>{extracting ? 'Extracting…' : 'Auto-Fill Fields from PDF'}</span>
+                        <span>
+                          {extracting
+                            ? 'Extracting…'
+                            : form.masterPlanFileSizeBytes !== null &&
+                                form.masterPlanFileSizeBytes > MAX_PLAN_EXTRACT_BYTES
+                              ? 'Over 20 MB (Manual Entry)'
+                              : 'Auto-Fill Fields from PDF'}
+                        </span>
                       </button>
                     ) : null}
                   </div>

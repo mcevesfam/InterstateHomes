@@ -68,13 +68,14 @@ function normalizeTakeoffMetrics(
 }
 
 function serializeDemoHome(
-  h: DemoHome,
+  h: DemoHome & { plateHeightFt?: number },
   canSeeInternal: boolean,
   latestRevision?: string
 ) {
   return {
     ...h,
     planLibraryId: h.planLibraryId ?? null,
+    plateHeightFt: h.plateHeightFt ?? 9,
     modelName: h.modelName ?? null,
     parcelNumber: h.parcelNumber ?? null,
     zoning: h.zoning ?? null,
@@ -110,6 +111,7 @@ function serializeDbHome(
     bedrooms: h.bedrooms,
     baths: Number(h.baths),
     stories: h.stories,
+    plateHeightFt: h.plateHeightFt !== null && h.plateHeightFt !== undefined ? Number(h.plateHeightFt) : 9,
     roofPitch: h.roofPitch,
     exteriorFinishMix: h.exteriorFinishMix,
     modelName: h.modelName ?? null,
@@ -439,7 +441,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
 
         const initialRevisionLabel = normalizedInitialUpload?.revisionLabel ?? 'Rev 1';
         const id = `home-${subCode.toLowerCase()}-${d.lot.trim().toLowerCase()}-${Date.now().toString(36)}`;
-        const newHome: DemoHome = {
+        const newHome: DemoHome & { plateHeightFt?: number } = {
           id,
           homeCode,
           subdivisionCode: subCode,
@@ -455,6 +457,7 @@ export async function registerHomesRoutes(app: FastifyInstance) {
           bedrooms: d.bedrooms,
           baths: d.baths,
           stories: d.stories,
+          plateHeightFt: d.plateHeightFt,
           roofPitch: d.roofPitch,
           exteriorFinishMix: d.exteriorFinishMix,
           modelName: d.modelName ?? null,
@@ -746,6 +749,9 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         if (d.bedrooms !== undefined) home.bedrooms = d.bedrooms;
         if (d.baths !== undefined) home.baths = d.baths;
         if (d.stories !== undefined) home.stories = d.stories;
+        if (d.plateHeightFt !== undefined) {
+          (home as DemoHome & { plateHeightFt?: number }).plateHeightFt = d.plateHeightFt;
+        }
         if (d.roofPitch !== undefined) home.roofPitch = d.roofPitch;
         if (d.exteriorFinishMix !== undefined) home.exteriorFinishMix = d.exteriorFinishMix;
         if (d.modelName !== undefined) home.modelName = normalizeOptionalText(d.modelName) ?? null;
