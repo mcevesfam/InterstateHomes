@@ -118,6 +118,16 @@ export interface DemoPlanLibraryItem {
   updatedAt: string;
 }
 
+export interface DemoPlanLibraryQuantity {
+  id: string;
+  planId: string;
+  costCode: string;
+  quantity: number;
+  unit: string;
+  sourceNote: string | null;
+  updatedAt: string;
+}
+
 export interface DemoSubcontractor {
   id: string;
   legalName: string;
@@ -733,6 +743,7 @@ export interface DemoStore {
   users: DemoUser[];
   userEmailAliases: DemoUserEmailAlias[];
   planLibrary: DemoPlanLibraryItem[];
+  planLibraryQuantities: DemoPlanLibraryQuantity[];
   homes: DemoHome[];
   homePlanRevisions: DemoHomePlanRevision[];
   subcontractors: DemoSubcontractor[];
@@ -873,6 +884,7 @@ export const demoStore: DemoStore = {
       updatedAt: '2026-11-01T00:00:00Z',
     },
   ],
+  planLibraryQuantities: [],
   homes: initialHomes,
   homePlanRevisions: [
     {

@@ -7,17 +7,21 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Layers,
   Pencil,
   Plus,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type {
-  ExtractedPlanSpecs,
-  HomeTakeoffMetrics,
-  PlanLibraryItemDTO,
-  UserRole,
+import {
+  COST_CODES,
+  type ExtractedPlanSpecs,
+  type HomeTakeoffMetrics,
+  type PlanLibraryItemDTO,
+  type PlanLibraryQuantityDTO,
+  type UserRole,
 } from '@interstate/shared';
 import { apiFetch, uploadFileToPresignedUrl } from '@/lib/api';
 
@@ -415,8 +419,22 @@ export function PlanLibraryModal({
   onPlansChanged: () => Promise<void> | void;
   onSelectPlan?: (plan: PlanLibraryItemDTO) => void;
 }) {
-  const [mode, setMode] = useState<'list' | 'form'>('list');
+  const [mode, setMode] = useState<'list' | 'form' | 'takeoffs'>('list');
   const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [takeoffsPlan, setTakeoffsPlan] = useState<PlanLibraryItemDTO | null>(null);
+  const [takeoffRows, setTakeoffRows] = useState<
+    Array<{
+      costCode: string;
+      costCodeName: string;
+      classificationName: string;
+      quantity: string;
+      unit: string;
+      sourceNote: string;
+    }>
+  >([]);
+  const [takeoffsLoading, setTakeoffsLoading] = useState(false);
+  const [takeoffsSaving, setTakeoffsSaving] = useState(false);
+  const [addCostCode, setAddCostCode] = useState('');
   const [form, setForm] = useState<PlanLibraryFormState>(createEmptyPlanForm);
   const [saving, setSaving] = useState(false);
   const [uploadingMaster, setUploadingMaster] = useState(false);
@@ -433,6 +451,9 @@ export function PlanLibraryModal({
     if (!isOpen) {
       setMode('list');
       setEditingPlanId(null);
+      setTakeoffsPlan(null);
+      setTakeoffRows([]);
+      setAddCostCode('');
       setNotice(null);
       setConfirmArchiveId(null);
       setExtractNotes([]);
@@ -456,6 +477,7 @@ export function PlanLibraryModal({
 
   const openCreateForm = () => {
     setEditingPlanId(null);
+    setTakeoffsPlan(null);
     setForm(createEmptyPlanForm());
     setExtractNotes([]);
     setExtractSource(null);
@@ -465,11 +487,140 @@ export function PlanLibraryModal({
 
   const openEditForm = (plan: PlanLibraryItemDTO) => {
     setEditingPlanId(plan.id);
+    setTakeoffsPlan(plan);
     setForm(formFromPlanDto(plan));
     setExtractNotes([]);
     setExtractSource(null);
     setNotice(null);
     setMode('form');
+  };
+
+  const loadTakeoffsForPlan = async (plan: PlanLibraryItemDTO) => {
+    setTakeoffsLoading(true);
+    setTakeoffRows([]);
+    setAddCostCode('');
+    try {
+      const res = await apiFetch<{ planId: string; quantities: PlanLibraryQuantityDTO[] }>(
+        `/api/plan-library/${plan.id}/quantities`,
+        { role, subCompanyId }
+      );
+      setTakeoffRows(
+        (res.quantities ?? []).map((q) => ({
+          costCode: q.costCode,
+          costCodeName: q.costCodeName,
+          classificationName: q.classificationName,
+          quantity: String(q.quantity),
+          unit: q.unit,
+          sourceNote: q.sourceNote ?? '',
+        }))
+      );
+    } catch (err: unknown) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to load saved takeoffs for this plan.',
+      });
+    } finally {
+      setTakeoffsLoading(false);
+    }
+  };
+
+  const openTakeoffsPanel = (plan: PlanLibraryItemDTO) => {
+    setEditingPlanId(plan.id);
+    setTakeoffsPlan(plan);
+    setForm(formFromPlanDto(plan));
+    setNotice(null);
+    setMode('takeoffs');
+    void loadTakeoffsForPlan(plan);
+  };
+
+  const handleAddTakeoffCostCode = () => {
+    if (!addCostCode) return;
+    const def = COST_CODES.find((c) => c.code === addCostCode);
+    if (!def) return;
+    if (takeoffRows.some((r) => r.costCode === def.code)) return;
+    setTakeoffRows((prev) => [
+      ...prev,
+      {
+        costCode: def.code,
+        costCodeName: def.name,
+        classificationName: def.classificationName,
+        quantity: '1',
+        unit: 'LS',
+        sourceNote: '',
+      },
+    ]);
+    setAddCostCode('');
+  };
+
+  const handleSaveTakeoffs = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!takeoffsPlan) return;
+
+    const payloadQuantities: Array<{
+      costCode: string;
+      quantity: number;
+      unit: string;
+      sourceNote: string | null;
+    }> = [];
+
+    for (const row of takeoffRows) {
+      const qty = Number(row.quantity);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        setNotice({
+          type: 'err',
+          text: `Quantity for ${row.costCode} (${row.costCodeName}) must be greater than 0.`,
+        });
+        return;
+      }
+      const unit = row.unit.trim() || 'LS';
+      payloadQuantities.push({
+        costCode: row.costCode,
+        quantity: qty,
+        unit,
+        sourceNote: row.sourceNote.trim() || null,
+      });
+    }
+
+    setTakeoffsSaving(true);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        planId: string;
+        quantities: PlanLibraryQuantityDTO[];
+        quantityCount: number;
+      }>(`/api/plan-library/${takeoffsPlan.id}/quantities`, {
+        method: 'PUT',
+        role,
+        subCompanyId,
+        body: JSON.stringify({ quantities: payloadQuantities }),
+      });
+
+      setTakeoffRows(
+        (res.quantities ?? []).map((q) => ({
+          costCode: q.costCode,
+          costCodeName: q.costCodeName,
+          classificationName: q.classificationName,
+          quantity: String(q.quantity),
+          unit: q.unit,
+          sourceNote: q.sourceNote ?? '',
+        }))
+      );
+      setTakeoffsPlan((prev) =>
+        prev ? { ...prev, quantityCount: res.quantityCount ?? payloadQuantities.length } : prev
+      );
+      setNotice({
+        type: 'ok',
+        text: `Saved ${res.quantityCount ?? payloadQuantities.length} takeoff quantities for "${takeoffsPlan.planName}".`,
+      });
+      await onPlansChanged();
+    } catch (err: unknown) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save plan takeoff quantities.',
+      });
+    } finally {
+      setTakeoffsSaving(false);
+    }
   };
 
   const handleMasterFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -749,6 +900,7 @@ export function PlanLibraryModal({
                   onClick={() => {
                     setMode('list');
                     setEditingPlanId(null);
+                    setTakeoffsPlan(null);
                     setNotice(null);
                   }}
                   className="min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-md border border-white/25 text-xs font-semibold text-white hover:bg-white/10 cursor-pointer"
@@ -785,6 +937,56 @@ export function PlanLibraryModal({
                 >
                   Dismiss
                 </button>
+              </div>
+            ) : null}
+
+            {(mode === 'form' || mode === 'takeoffs') && editingPlanId && takeoffsPlan ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E3E3DE]">
+                <div className="text-xs font-display font-bold text-[#111111]">
+                  {takeoffsPlan.planName}
+                  {takeoffsPlan.modelName ? (
+                    <span className="font-sans font-normal text-[#5F5F5A]">
+                      {' '}
+                      ({takeoffsPlan.modelName})
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotice(null);
+                      setMode('form');
+                    }}
+                    className={`min-h-[44px] sm:min-h-[34px] px-3 py-1.5 rounded-md text-xs font-display font-semibold border transition-colors cursor-pointer ${
+                      mode === 'form'
+                        ? 'bg-[#111111] text-white border-[#111111]'
+                        : 'bg-white text-[#3B3B38] border-[#E3E3DE] hover:bg-[#F4F4F1]'
+                    }`}
+                  >
+                    Plan Specs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotice(null);
+                      if (mode !== 'takeoffs') {
+                        setMode('takeoffs');
+                        void loadTakeoffsForPlan(takeoffsPlan);
+                      }
+                    }}
+                    className={`min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-display font-semibold border transition-colors cursor-pointer ${
+                      mode === 'takeoffs'
+                        ? 'bg-[#111111] text-white border-[#111111]'
+                        : 'bg-white text-[#3B3B38] border-[#E3E3DE] hover:bg-[#F4F4F1]'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>
+                      Saved Takeoffs ({mode === 'takeoffs' && !takeoffsLoading ? takeoffRows.length : takeoffsPlan.quantityCount})
+                    </span>
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -892,6 +1094,14 @@ export function PlanLibraryModal({
                             ) : null}
                             <button
                               type="button"
+                              onClick={() => openTakeoffsPanel(plan)}
+                              className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#E3E3DE] bg-white text-xs font-semibold text-[#111111] hover:bg-[#F4F4F1] cursor-pointer"
+                            >
+                              <Layers className="w-3.5 h-3.5 text-[#8A5A00]" />
+                              <span>Saved Takeoffs ({plan.quantityCount})</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => openEditForm(plan)}
                               className="min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#E3E3DE] bg-white text-xs font-semibold text-[#111111] hover:bg-[#F4F4F1] cursor-pointer"
                             >
@@ -934,6 +1144,175 @@ export function PlanLibraryModal({
                   })}
                 </div>
               )
+            ) : mode === 'takeoffs' && takeoffsPlan ? (
+              <form onSubmit={handleSaveTakeoffs} className="space-y-4">
+                <div className="bg-[#F4F4F1]/70 border border-[#E3E3DE] rounded-lg p-3.5 space-y-2.5">
+                  <div className="text-xs text-[#3B3B38]">
+                    Default takeoff quantities &amp; units copied into new estimates when creating a
+                    home from <strong className="text-[#111111]">{takeoffsPlan.planName}</strong>.
+                    Subcontractor pricing stays fresh per job.
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <select
+                      aria-label="Add cost code takeoff"
+                      value={addCostCode}
+                      onChange={(e) => setAddCostCode(e.target.value)}
+                      className="flex-1 min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] bg-white rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                    >
+                      <option value="">+ Add Cost Code to Saved Takeoffs…</option>
+                      {COST_CODES.filter(
+                        (cc) => !takeoffRows.some((r) => r.costCode === cc.code)
+                      ).map((cc) => (
+                        <option key={cc.code} value={cc.code}>
+                          {cc.code} — {cc.name} ({cc.classificationName})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!addCostCode}
+                      onClick={handleAddTakeoffCostCode}
+                      className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-md bg-[#111111] text-white text-xs font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-45 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                </div>
+
+                {takeoffsLoading ? (
+                  <div className="border border-[#E3E3DE] rounded-lg px-4 py-8 text-center text-xs text-[#5F5F5A]">
+                    Loading saved takeoffs…
+                  </div>
+                ) : takeoffRows.length === 0 ? (
+                  <div className="border border-dashed border-[#E3E3DE] rounded-lg px-4 py-8 text-center text-xs text-[#5F5F5A]">
+                    No saved takeoff quantities yet. Add a cost code above or use &quot;Save to Plan
+                    Library&quot; from an existing home estimate.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {takeoffRows.map((row) => (
+                      <div
+                        key={row.costCode}
+                        className="border border-[#E3E3DE] rounded-lg p-3 bg-white space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-display font-bold text-[#111111] break-words">
+                              <span className="font-mono text-[#8A5A00]">{row.costCode}</span> —{' '}
+                              {row.costCodeName}
+                            </div>
+                            <div className="text-[11px] text-[#5F5F5A]">
+                              {row.classificationName}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTakeoffRows((prev) =>
+                                prev.filter((r) => r.costCode !== row.costCode)
+                              )
+                            }
+                            aria-label={`Remove ${row.costCode}`}
+                            className="min-h-[44px] sm:min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#FECACA] bg-[#FEF2F2] text-[11px] font-semibold text-[#991B1B] hover:bg-[#FEE2E2] cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                          <div className="sm:col-span-3">
+                            <label className="block text-[11px] font-semibold text-[#3B3B38] mb-1">
+                              Quantity *
+                            </label>
+                            <input
+                              type="number"
+                              min={0.01}
+                              step="any"
+                              required
+                              aria-label={`${row.costCode} Quantity`}
+                              value={row.quantity}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setTakeoffRows((prev) =>
+                                  prev.map((r) =>
+                                    r.costCode === row.costCode ? { ...r, quantity: val } : r
+                                  )
+                                );
+                              }}
+                              className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111] tabular-nums"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[11px] font-semibold text-[#3B3B38] mb-1">
+                              Unit *
+                            </label>
+                            <input
+                              required
+                              maxLength={32}
+                              aria-label={`${row.costCode} Unit`}
+                              placeholder="LS"
+                              value={row.unit}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setTakeoffRows((prev) =>
+                                  prev.map((r) =>
+                                    r.costCode === row.costCode ? { ...r, unit: val } : r
+                                  )
+                                );
+                              }}
+                              className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                            />
+                          </div>
+                          <div className="sm:col-span-6">
+                            <label className="block text-[11px] font-semibold text-[#3B3B38] mb-1">
+                              Source Note
+                            </label>
+                            <input
+                              maxLength={500}
+                              aria-label={`${row.costCode} Source Note`}
+                              placeholder="e.g. Captured from CH-25"
+                              value={row.sourceNote}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setTakeoffRows((prev) =>
+                                  prev.map((r) =>
+                                    r.costCode === row.costCode ? { ...r, sourceNote: val } : r
+                                  )
+                                );
+                              }}
+                              className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-3 border-t border-[#E3E3DE]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('list');
+                      setEditingPlanId(null);
+                      setTakeoffsPlan(null);
+                      setNotice(null);
+                    }}
+                    className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-md border border-[#E3E3DE] text-xs font-display font-semibold text-[#3B3B38] hover:bg-[#F4F4F1] cursor-pointer"
+                  >
+                    Back to Library
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={takeoffsSaving || takeoffsLoading}
+                    className="w-full sm:w-auto min-h-[44px] px-5 py-2 rounded-md bg-[#FCAE1A] text-[#111111] text-xs font-display font-bold hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
+                  >
+                    {takeoffsSaving ? 'Saving Takeoffs…' : 'Save Takeoffs'}
+                  </button>
+                </div>
+              </form>
             ) : (
               <form onSubmit={handleSavePlan} className="space-y-4">
                 <div className="bg-[#F4F4F1]/70 border border-[#E3E3DE] rounded-lg p-4 space-y-3">

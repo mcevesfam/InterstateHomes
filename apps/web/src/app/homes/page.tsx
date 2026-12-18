@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Eye, FolderOpen } from 'lucide-react';
+import { BookmarkPlus, Eye, FolderOpen, Pencil } from 'lucide-react';
 import {
   canAccess,
   HOME_PLAN_REVISION_FILE_TYPES,
@@ -30,6 +30,7 @@ import {
   type ExtractedFieldApplyKey,
   type InitialPlanUploadState,
 } from '@/components/PlanIntakeAssistant';
+import { SaveToPlanLibraryModal } from '@/components/SaveToPlanLibraryModal';
 
 type GarageHanding = 'Left' | 'Right' | 'Detached' | 'N/A';
 
@@ -61,6 +62,7 @@ interface HomeItem {
   takeoffMetrics: HomeTakeoffMetrics | null;
   stage: string;
   planRevision: string;
+  planLibraryId?: string | null;
   soldAmountCents: number | null;
 }
 
@@ -454,6 +456,7 @@ export default function HomesPage() {
   const [selectedPlanLibraryId, setSelectedPlanLibraryId] = useState<string>('');
   const [initialPlanUpload, setInitialPlanUpload] = useState<InitialPlanUploadState | null>(null);
   const [quickViewTarget, setQuickViewTarget] = useState<PlanQuickViewTarget | null>(null);
+  const [saveToPlanHome, setSaveToPlanHome] = useState<HomeItem | null>(null);
   const [showIntake, setShowIntake] = useState(false);
   const [intakeTakeoffExpanded, setIntakeTakeoffExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -479,6 +482,12 @@ export default function HomesPage() {
   const [revCategoryFilter, setRevCategoryFilter] = useState<'all' | HomePlanRevisionFileType>(
     'all'
   );
+  const [editingRevId, setEditingRevId] = useState<string | null>(null);
+  const [editRevLabel, setEditRevLabel] = useState('');
+  const [editRevFileType, setEditRevFileType] = useState<HomePlanRevisionFileType>('plan_set');
+  const [editRevIsRedline, setEditRevIsRedline] = useState(false);
+  const [editRevNotes, setEditRevNotes] = useState('');
+  const [savingRevEdit, setSavingRevEdit] = useState(false);
 
   // Upload revision form state
   const [revLabel, setRevLabel] = useState('');
@@ -602,6 +611,7 @@ export default function HomesPage() {
     setRevisionsNotice(null);
     setRevisionsError(null);
     setRevCategoryFilter('all');
+    setEditingRevId(null);
     setRevLabel('');
     setRevFileType('plan_set');
     setRevIsRedline(false);
@@ -609,6 +619,56 @@ export default function HomesPage() {
     setRevFile(null);
     setRevFileInputKey((k) => k + 1);
     void loadRevisions(home.id);
+  };
+
+  const startEditRevision = (rev: HomePlanRevisionItem) => {
+    setEditingRevId(rev.id);
+    setEditRevLabel(rev.revisionLabel);
+    setEditRevFileType(rev.fileType);
+    setEditRevIsRedline(rev.isRedline);
+    setEditRevNotes(rev.notes ?? '');
+    setRevisionsNotice(null);
+  };
+
+  const handleSaveRevisionEdit = async (e: React.FormEvent, rev: HomePlanRevisionItem) => {
+    e.preventDefault();
+    if (!revisionsHome) return;
+    if (!editRevLabel.trim()) {
+      setRevisionsNotice({ type: 'err', text: 'Revision label is required.' });
+      return;
+    }
+    setSavingRevEdit(true);
+    setRevisionsNotice(null);
+    try {
+      const res = await apiFetch<{ revision: HomePlanRevisionItem }>(
+        `/api/homes/${revisionsHome.id}/revisions/${rev.id}`,
+        {
+          method: 'PATCH',
+          role,
+          subCompanyId,
+          body: JSON.stringify({
+            revisionLabel: editRevLabel.trim(),
+            fileType: editRevFileType,
+            isRedline: editRevIsRedline,
+            notes: editRevNotes.trim() || null,
+          }),
+        }
+      );
+      setRevisions((prev) => prev.map((r) => (r.id === rev.id ? res.revision : r)));
+      setEditingRevId(null);
+      setRevisionsNotice({
+        type: 'ok',
+        text: `Updated "${res.revision.revisionLabel}" (${HOME_PLAN_REVISION_FILE_TYPE_LABELS[res.revision.fileType] ?? res.revision.fileType}).`,
+      });
+      await loadHomes();
+    } catch (err: unknown) {
+      setRevisionsNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update revision metadata.',
+      });
+    } finally {
+      setSavingRevEdit(false);
+    }
   };
 
   const resetIntakeState = () => {
@@ -1476,6 +1536,16 @@ export default function HomesPage() {
                         </button>
                       ) : null}
                     </div>
+                    {canIntake ? (
+                      <button
+                        type="button"
+                        onClick={() => setSaveToPlanHome(h)}
+                        className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5 text-[#8A5A00]" />
+                        <span>Save to Plan Library</span>
+                      </button>
+                    ) : null}
                     {canBuildEstimates ? (
                       <Link
                         href={`/estimates?homeId=${h.id}`}
@@ -1596,13 +1666,23 @@ export default function HomesPage() {
                               Plans &amp; Redlines
                             </button>
                             {canIntake ? (
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(h)}
-                                className="px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-xs font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                Edit
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(h)}
+                                  className="px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-xs font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSaveToPlanHome(h)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[#E3E3DE] bg-white text-xs font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  <BookmarkPlus className="w-3.5 h-3.5 text-[#8A5A00]" />
+                                  <span>Save to Plan Library</span>
+                                </button>
+                              </>
                             ) : null}
                             {canBuildEstimates ? (
                               <Link
@@ -2077,63 +2157,171 @@ export default function HomesPage() {
                             fileSizeBytes: rev.fileSizeBytes,
                           });
 
+                        const isEditingThisRev = editingRevId === rev.id;
+
                         return (
                           <div
                             key={rev.id}
-                            className="border border-[#E3E3DE] rounded-lg p-3.5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            className="border border-[#E3E3DE] rounded-lg p-3.5 bg-white space-y-3"
                           >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-display font-bold text-sm text-[#111111]">
-                                  {rev.revisionLabel}
-                                </span>
-                                <span className="inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#3B3B38]">
-                                  {HOME_PLAN_REVISION_FILE_TYPE_LABELS[rev.fileType] ?? rev.fileType}
-                                </span>
-                                {rev.isRedline ? (
-                                  <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#FEF2F2] text-[#991B1B] border border-[#FECACA]">
-                                    Redline
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-display font-bold text-sm text-[#111111]">
+                                    {rev.revisionLabel}
                                   </span>
+                                  <span className="inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F1] text-[#3B3B38]">
+                                    {HOME_PLAN_REVISION_FILE_TYPE_LABELS[rev.fileType] ?? rev.fileType}
+                                  </span>
+                                  {rev.isRedline ? (
+                                    <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#FEF2F2] text-[#991B1B] border border-[#FECACA]">
+                                      Redline
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={openRevQuickView}
+                                  className="inline-flex items-center gap-1.5 text-left text-xs font-medium text-[#111111] hover:underline hover:text-[#8A5A00] break-all cursor-pointer max-w-full"
+                                  title={`Quick view ${rev.fileName}`}
+                                >
+                                  <Eye className="w-3.5 h-3.5 shrink-0 text-[#8A5A00]" />
+                                  <span className="break-all">{rev.fileName}</span>
+                                </button>
+                                <div className="text-[11px] text-[#5F5F5A] tabular-nums">
+                                  {formatFileSize(rev.fileSizeBytes)} · Uploaded{' '}
+                                  {formatTimestamp(rev.uploadedAt)}
+                                </div>
+                                {rev.notes ? (
+                                  <p className="text-xs text-[#5F5F5A] pt-0.5 break-words">
+                                    {rev.notes}
+                                  </p>
                                 ) : null}
                               </div>
-                              <button
-                                type="button"
-                                onClick={openRevQuickView}
-                                className="inline-flex items-center gap-1.5 text-left text-xs font-medium text-[#111111] hover:underline hover:text-[#8A5A00] break-all cursor-pointer max-w-full"
-                                title={`Quick view ${rev.fileName}`}
-                              >
-                                <Eye className="w-3.5 h-3.5 shrink-0 text-[#8A5A00]" />
-                                <span className="break-all">{rev.fileName}</span>
-                              </button>
-                              <div className="text-[11px] text-[#5F5F5A] tabular-nums">
-                                {formatFileSize(rev.fileSizeBytes)} · Uploaded{' '}
-                                {formatTimestamp(rev.uploadedAt)}
+
+                              <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={openRevQuickView}
+                                  className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#E3E3DE] bg-[#F4F4F1] text-xs font-display font-semibold text-[#111111] hover:bg-[#E3E3DE] transition-colors cursor-pointer"
+                                >
+                                  <Eye className="w-3.5 h-3.5 text-[#8A5A00]" />
+                                  <span>Quick View</span>
+                                </button>
+                                {canIntake ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      isEditingThisRev
+                                        ? setEditingRevId(null)
+                                        : startEditRevision(rev)
+                                    }
+                                    className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#F4F4F1] transition-colors cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>{isEditingThisRev ? 'Cancel Edit' : 'Edit'}</span>
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  disabled={downloadingRevId === rev.id}
+                                  onClick={() => void handleDownloadRevision(rev)}
+                                  className="min-h-[44px] sm:min-h-[36px] px-3.5 py-2 rounded-md border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
+                                >
+                                  {downloadingRevId === rev.id ? 'Preparing...' : 'Download'}
+                                </button>
                               </div>
-                              {rev.notes ? (
-                                <p className="text-xs text-[#5F5F5A] pt-0.5 break-words">
-                                  {rev.notes}
-                                </p>
-                              ) : null}
                             </div>
 
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={openRevQuickView}
-                                className="min-h-[44px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#E3E3DE] bg-[#F4F4F1] text-xs font-display font-semibold text-[#111111] hover:bg-[#E3E3DE] transition-colors cursor-pointer"
+                            {isEditingThisRev && canIntake ? (
+                              <form
+                                onSubmit={(e) => void handleSaveRevisionEdit(e, rev)}
+                                className="pt-3 border-t border-[#E3E3DE] space-y-3 bg-[#F4F4F1]/50 -mx-3.5 -mb-3.5 px-3.5 pb-3.5 rounded-b-lg"
                               >
-                                <Eye className="w-3.5 h-3.5 text-[#8A5A00]" />
-                                <span>Quick View</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={downloadingRevId === rev.id}
-                                onClick={() => void handleDownloadRevision(rev)}
-                                className="min-h-[44px] sm:min-h-[36px] px-3.5 py-2 rounded-md border border-[#111111] bg-white text-xs font-display font-semibold text-[#111111] hover:bg-[#111111] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
-                              >
-                                {downloadingRevId === rev.id ? 'Preparing...' : 'Download'}
-                              </button>
-                            </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                  <div>
+                                    <label className="block text-[11px] font-semibold text-[#111111] mb-1">
+                                      Revision Label *
+                                    </label>
+                                    <input
+                                      required
+                                      maxLength={60}
+                                      value={editRevLabel}
+                                      onChange={(e) => setEditRevLabel(e.target.value)}
+                                      className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] bg-white rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[11px] font-semibold text-[#111111] mb-1">
+                                      Document Type *
+                                    </label>
+                                    <select
+                                      value={editRevFileType}
+                                      onChange={(e) => {
+                                        const next = e.target.value as HomePlanRevisionFileType;
+                                        setEditRevFileType(next);
+                                        if (next === 'redlines') setEditRevIsRedline(true);
+                                      }}
+                                      className="w-full min-h-[44px] sm:min-h-[38px] border border-[#E3E3DE] bg-white rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                                    >
+                                      {HOME_PLAN_REVISION_FILE_TYPES.map((ft) => (
+                                        <option key={ft} value={ft}>
+                                          {HOME_PLAN_REVISION_FILE_TYPE_LABELS[ft]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    id={`edit-rev-redline-${rev.id}`}
+                                    type="checkbox"
+                                    checked={editRevIsRedline}
+                                    onChange={(e) => setEditRevIsRedline(e.target.checked)}
+                                    className="h-4 w-4 rounded border-[#E3E3DE] accent-[#991B1B]"
+                                  />
+                                  <label
+                                    htmlFor={`edit-rev-redline-${rev.id}`}
+                                    className="text-xs font-semibold text-[#111111] cursor-pointer"
+                                  >
+                                    Mark as Redline revision
+                                  </label>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[11px] font-semibold text-[#111111] mb-1">
+                                    Notes
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    maxLength={1000}
+                                    value={editRevNotes}
+                                    onChange={(e) => setEditRevNotes(e.target.value)}
+                                    placeholder="Notes about this revision..."
+                                    className="w-full border border-[#E3E3DE] bg-white rounded-md px-3 py-1.5 text-base sm:text-xs text-[#111111]"
+                                  />
+                                </div>
+
+                                <div className="flex flex-col-reverse sm:flex-row justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={savingRevEdit}
+                                    onClick={() => setEditingRevId(null)}
+                                    className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-md border border-[#E3E3DE] bg-white text-xs font-semibold text-[#3B3B38] hover:bg-[#F4F4F1] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={savingRevEdit}
+                                    className="w-full sm:w-auto min-h-[44px] sm:min-h-[36px] px-4 py-1.5 rounded-md bg-[#111111] text-white text-xs font-display font-semibold hover:bg-[#FCAE1A] hover:text-[#111111] disabled:opacity-60 transition-colors cursor-pointer"
+                                  >
+                                    {savingRevEdit ? 'Saving…' : 'Save'}
+                                  </button>
+                                </div>
+                              </form>
+                            ) : null}
                           </div>
                         );
                       })}
@@ -2168,6 +2356,22 @@ export default function HomesPage() {
         role={role}
         subCompanyId={subCompanyId}
         onClose={() => setQuickViewTarget(null)}
+      />
+
+      <SaveToPlanLibraryModal
+        open={Boolean(saveToPlanHome)}
+        homeId={saveToPlanHome?.id ?? ''}
+        homeCode={saveToPlanHome?.homeCode ?? ''}
+        defaultPlanName={saveToPlanHome?.planName ?? ''}
+        linkedPlanLibraryId={saveToPlanHome?.planLibraryId ?? null}
+        onClose={() => setSaveToPlanHome(null)}
+        onSaved={(result) => {
+          setFeedback({
+            type: 'ok',
+            text: `Saved "${result.plan.planName}" to Standard Plan Library (${result.quantitiesSavedCount} takeoff quantities).`,
+          });
+          void Promise.all([loadHomes(), loadPlanLibrary()]);
+        }}
       />
     </div>
   );

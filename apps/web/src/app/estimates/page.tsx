@@ -8,12 +8,14 @@ import { apiFetch, formatCurrencyExact } from '@/lib/api';
 import { usePageContext } from '@/lib/page-context';
 import { useRole } from '@/lib/role-context';
 import { InterstateLogo } from '@/components/InterstateLogo';
+import { SaveToPlanLibraryModal } from '@/components/SaveToPlanLibraryModal';
 
 interface HomeSummary {
   id: string;
   homeCode: string;
   subdivisionName: string;
   planName: string;
+  planLibraryId?: string | null;
   modelName?: string | null;
   parcelNumber?: string | null;
   zoning?: string | null;
@@ -181,6 +183,8 @@ export default function EstimatesPage() {
   const [editDraft, setEditDraft] = useState<EditLineDraft | null>(null);
   const [savingLine, setSavingLine] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [showSavePlanModal, setShowSavePlanModal] = useState(false);
+  const [planLibraryNotice, setPlanLibraryNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -301,6 +305,8 @@ export default function EstimatesPage() {
     setData(null);
     setHomeownerPreview(null);
     setShowHomeownerPdf(false);
+    setShowSavePlanModal(false);
+    setPlanLibraryNotice(null);
     void loadEstimate(homeId, () => cancelled);
 
     return () => {
@@ -629,7 +635,7 @@ export default function EstimatesPage() {
           </p>
         </div>
         {homes.length > 0 ? (
-          <div className="flex flex-col sm:flex-row w-full sm:w-auto items-stretch sm:items-center gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap w-full sm:w-auto items-stretch sm:items-center gap-2.5">
             <select
               aria-label="Select home estimate"
               value={homeId}
@@ -646,6 +652,15 @@ export default function EstimatesPage() {
                 </option>
               ))}
             </select>
+            {canIntake && data?.home ? (
+              <button
+                type="button"
+                onClick={() => setShowSavePlanModal(true)}
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-0 flex items-center justify-center px-4 py-2.5 rounded-md border border-[#E3E3DE] bg-white text-xs font-display font-semibold text-[#111111] hover:border-[#111111] transition-colors whitespace-nowrap"
+              >
+                Save to Plan Library
+              </button>
+            ) : null}
             {canExportHomeowner && homeId ? (
               <button
                 type="button"
@@ -681,6 +696,24 @@ export default function EstimatesPage() {
           }`}
         >
           {actionBanner.text}
+        </div>
+      ) : null}
+
+      {planLibraryNotice ? (
+        <div
+          role="status"
+          data-print-hide="true"
+          className="rounded-lg px-4 py-2.5 text-xs border bg-[#DCFCE7] border-[#BBF7D0] text-[#166534] flex items-center justify-between gap-3"
+        >
+          <span className="min-w-0 break-words">{planLibraryNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss plan library notice"
+            onClick={() => setPlanLibraryNotice(null)}
+            className="shrink-0 min-w-[44px] min-h-[44px] sm:min-w-[28px] sm:min-h-[28px] flex items-center justify-center rounded text-[#166534] hover:bg-[#BBF7D0]/50 transition-colors"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
 
@@ -1623,6 +1656,40 @@ export default function EstimatesPage() {
             </form>
           </div>
         </div>
+      ) : null}
+
+      {canIntake && data?.home ? (
+        <SaveToPlanLibraryModal
+          open={showSavePlanModal}
+          homeId={data.home.id}
+          homeCode={data.home.homeCode}
+          defaultPlanName={data.home.planName}
+          linkedPlanLibraryId={data.home.planLibraryId ?? null}
+          onClose={() => setShowSavePlanModal(false)}
+          onSaved={(result) => {
+            const savedHomeId = data.home.id;
+            setShowSavePlanModal(false);
+            setPlanLibraryNotice(
+              `Saved "${result.plan.planName}" to Plan Library with ${result.quantitiesSavedCount} takeoff quantities.`
+            );
+            setData((prev) =>
+              prev && prev.home.id === savedHomeId
+                ? {
+                    ...prev,
+                    home: {
+                      ...prev.home,
+                      planLibraryId: result.homePlanLibraryId,
+                    },
+                  }
+                : prev
+            );
+            setHomes((prev) =>
+              prev.map((h) =>
+                h.id === savedHomeId ? { ...h, planLibraryId: result.homePlanLibraryId } : h
+              )
+            );
+          }}
+        />
       ) : null}
     </div>
   );

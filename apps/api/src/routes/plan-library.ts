@@ -1,19 +1,26 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import {
+  COST_CODE_MAP,
   DEFAULT_SYSTEM_SETTINGS,
   canAccess,
   createPlanLibrarySchema,
   extractPlanSpecsRequestSchema,
   planLibraryUploadUrlSchema,
+  replacePlanLibraryQuantitiesSchema,
   updatePlanLibrarySchema,
   type HomeTakeoffMetrics,
   type PlanLibraryItemDTO,
+  type PlanLibraryQuantityDTO,
 } from '@interstate/shared';
-import { demoStore, type DemoPlanLibraryItem } from '../data/demo-store.js';
+import {
+  demoStore,
+  type DemoPlanLibraryItem,
+  type DemoPlanLibraryQuantity,
+} from '../data/demo-store.js';
 import { getDb } from '../db/client.js';
-import { planLibrary, planLibraryQuantities, systemSettings } from '../db/schema/index.js';
+import { costCodes, planLibrary, planLibraryQuantities, systemSettings } from '../db/schema/index.js';
 import { isUsingDemoStore, requirePermission } from '../security/auth-plugin.js';
 import { isValidUuid, writeAuditLog } from '../security/audit.js';
 import { extractPlanSpecsFromBuffer } from '../services/plan-extract.js';
@@ -50,7 +57,7 @@ function normalizeTakeoffMetrics(
   return val;
 }
 
-function serializeDemoPlan(p: DemoPlanLibraryItem, quantityCount = 0): PlanLibraryItemDTO {
+export function serializeDemoPlan(p: DemoPlanLibraryItem, quantityCount = 0): PlanLibraryItemDTO {
   return {
     id: p.id,
     planName: p.planName,
@@ -81,7 +88,7 @@ function serializeDemoPlan(p: DemoPlanLibraryItem, quantityCount = 0): PlanLibra
   };
 }
 
-function serializeDbPlan(
+export function serializeDbPlan(
   p: typeof planLibrary.$inferSelect,
   quantityCount = 0
 ): PlanLibraryItemDTO {
@@ -196,6 +203,42 @@ async function validateMasterPlanAttachment(
   return { ok: true, normalizedContentType };
 }
 
+function serializeQuantityRow(
+  q: {
+    id: string;
+    planId: string;
+    costCode: string;
+    quantity: number | string;
+    unit: string;
+    sourceNote: string | null;
+    updatedAt: string | Date;
+  },
+  codeMeta?: { name: string; classificationCode: string; classificationName: string; sortOrder: number }
+): PlanLibraryQuantityDTO & { _sortOrder: number } {
+  const def = COST_CODE_MAP.get(q.costCode);
+  return {
+    id: q.id,
+    planId: q.planId,
+    costCode: q.costCode,
+    costCodeName: codeMeta?.name ?? def?.name ?? q.costCode,
+    classificationCode: codeMeta?.classificationCode ?? def?.classificationCode ?? '',
+    classificationName: codeMeta?.classificationName ?? def?.classificationName ?? '',
+    quantity: Number(q.quantity),
+    unit: q.unit,
+    sourceNote: q.sourceNote ?? null,
+    updatedAt: typeof q.updatedAt === 'string' ? q.updatedAt : q.updatedAt.toISOString(),
+    _sortOrder: codeMeta?.sortOrder ?? def?.sortOrder ?? 9999,
+  };
+}
+
+function sortAndStripQuantities(
+  items: Array<PlanLibraryQuantityDTO & { _sortOrder: number }>
+): PlanLibraryQuantityDTO[] {
+  return items
+    .sort((a, b) => a._sortOrder - b._sortOrder || a.costCode.localeCompare(b.costCode))
+    .map(({ _sortOrder: _omit, ...dto }) => dto);
+}
+
 export async function registerPlanLibraryRoutes(app: FastifyInstance) {
   app.get(
     '/api/plan-library',
@@ -205,10 +248,14 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
     },
     async () => {
       if (isUsingDemoStore()) {
+        const countMap = new Map<string, number>();
+        for (const q of demoStore.planLibraryQuantities) {
+          countMap.set(q.planId, (countMap.get(q.planId) ?? 0) + 1);
+        }
         const plans = demoStore.planLibrary
           .filter((p) => p.active)
           .sort((a, b) => a.planName.localeCompare(b.planName))
-          .map((p) => serializeDemoPlan(p, 0));
+          .map((p) => serializeDemoPlan(p, countMap.get(p.id) ?? 0));
         return { plans };
       }
 
@@ -891,6 +938,244 @@ export async function registerPlanLibraryRoutes(app: FastifyInstance) {
       });
 
       return { extracted };
+    }
+  );
+
+  app.get(
+    '/api/plan-library/:id/quantities',
+    {
+      preHandler: [requireInternalPlanReader],
+      schema: { tags: ['Plan Library'], summary: 'Get saved per-cost-code takeoff quantities for a standard plan' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+
+      if (isUsingDemoStore()) {
+        const plan = demoStore.planLibrary.find((p) => p.id === id && p.active);
+        if (!plan) {
+          return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+        }
+        const quantities = sortAndStripQuantities(
+          demoStore.planLibraryQuantities
+            .filter((q) => q.planId === id)
+            .map((q) => serializeQuantityRow(q))
+        );
+        return { planId: id, quantities };
+      }
+
+      if (!isValidUuid(id)) {
+        return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+      }
+      const db = getDb();
+      const [plan] = await db
+        .select({ id: planLibrary.id })
+        .from(planLibrary)
+        .where(and(eq(planLibrary.id, id), eq(planLibrary.active, true)))
+        .limit(1);
+      if (!plan) {
+        return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+      }
+
+      const rows = await db
+        .select({
+          id: planLibraryQuantities.id,
+          planId: planLibraryQuantities.planId,
+          costCode: planLibraryQuantities.costCode,
+          quantity: planLibraryQuantities.quantity,
+          unit: planLibraryQuantities.unit,
+          sourceNote: planLibraryQuantities.sourceNote,
+          updatedAt: planLibraryQuantities.updatedAt,
+          codeName: costCodes.name,
+          classificationCode: costCodes.classificationCode,
+          sortOrder: costCodes.sortOrder,
+        })
+        .from(planLibraryQuantities)
+        .innerJoin(costCodes, eq(planLibraryQuantities.costCode, costCodes.code))
+        .where(eq(planLibraryQuantities.planId, id))
+        .orderBy(asc(costCodes.sortOrder));
+
+      const quantities = sortAndStripQuantities(
+        rows.map((r) =>
+          serializeQuantityRow(r, {
+            name: r.codeName,
+            classificationCode: r.classificationCode,
+            classificationName: COST_CODE_MAP.get(r.costCode)?.classificationName ?? r.classificationCode,
+            sortOrder: r.sortOrder,
+          })
+        )
+      );
+
+      return { planId: id, quantities };
+    }
+  );
+
+  app.put(
+    '/api/plan-library/:id/quantities',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: { tags: ['Plan Library'], summary: 'Replace saved per-cost-code takeoff quantities for a standard plan' },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const parsed = replacePlanLibraryQuantitiesSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const d = parsed.data;
+
+      const seenCodes = new Set<string>();
+      for (const item of d.quantities) {
+        if (seenCodes.has(item.costCode)) {
+          return reply.status(400).send({
+            error: 'DuplicateCostCode',
+            message: `Cost code "${item.costCode}" appears more than once.`,
+          });
+        }
+        seenCodes.add(item.costCode);
+      }
+
+      if (isUsingDemoStore()) {
+        const plan = demoStore.planLibrary.find((p) => p.id === id && p.active);
+        if (!plan) {
+          return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+        }
+
+        const now = new Date().toISOString();
+        for (let i = demoStore.planLibraryQuantities.length - 1; i >= 0; i--) {
+          if (demoStore.planLibraryQuantities[i]!.planId === id) {
+            demoStore.planLibraryQuantities.splice(i, 1);
+          }
+        }
+
+        const insertedDemo: DemoPlanLibraryQuantity[] = d.quantities.map((q) => ({
+          id: `plq-${crypto.randomUUID()}`,
+          planId: id,
+          costCode: q.costCode,
+          quantity: q.quantity,
+          unit: q.unit.trim(),
+          sourceNote: normalizeOptionalText(q.sourceNote) ?? null,
+          updatedAt: now,
+        }));
+        demoStore.planLibraryQuantities.push(...insertedDemo);
+        plan.updatedAt = now;
+
+        const quantities = sortAndStripQuantities(
+          insertedDemo.map((q) => serializeQuantityRow(q))
+        );
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'PLAN_LIBRARY_QUANTITIES_UPDATED',
+          entityType: 'plan_library',
+          entityId: id,
+          ipAddress: request.ip,
+          afterValues: { planId: id, quantityCount: quantities.length },
+        });
+
+        return { planId: id, quantities, quantityCount: quantities.length };
+      }
+
+      if (!isValidUuid(id)) {
+        return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+      }
+      const db = getDb();
+      const [plan] = await db
+        .select({ id: planLibrary.id })
+        .from(planLibrary)
+        .where(and(eq(planLibrary.id, id), eq(planLibrary.active, true)))
+        .limit(1);
+      if (!plan) {
+        return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+      }
+
+      const submittedCodes = Array.from(seenCodes);
+      const validCodeMap = new Map<
+        string,
+        { name: string; classificationCode: string; sortOrder: number }
+      >();
+
+      if (submittedCodes.length > 0) {
+        const dbCodes = await db
+          .select({
+            code: costCodes.code,
+            name: costCodes.name,
+            classificationCode: costCodes.classificationCode,
+            sortOrder: costCodes.sortOrder,
+          })
+          .from(costCodes)
+          .where(inArray(costCodes.code, submittedCodes));
+
+        for (const c of dbCodes) {
+          validCodeMap.set(c.code, c);
+        }
+        const missingCode = submittedCodes.find((c) => !validCodeMap.has(c));
+        if (missingCode) {
+          return reply.status(400).send({
+            error: 'InvalidCostCode',
+            message: `Cost code "${missingCode}" does not exist.`,
+          });
+        }
+      }
+
+      const now = new Date();
+      const insertedRows = await db.transaction(async (tx) => {
+        await tx.delete(planLibraryQuantities).where(eq(planLibraryQuantities.planId, id));
+
+        let rows: Array<typeof planLibraryQuantities.$inferSelect> = [];
+        if (d.quantities.length > 0) {
+          rows = await tx
+            .insert(planLibraryQuantities)
+            .values(
+              d.quantities.map((q) => ({
+                planId: id,
+                costCode: q.costCode,
+                quantity: String(q.quantity),
+                unit: q.unit.trim(),
+                sourceNote: normalizeOptionalText(q.sourceNote) ?? null,
+                updatedAt: now,
+              }))
+            )
+            .returning();
+        }
+
+        await tx
+          .update(planLibrary)
+          .set({ updatedAt: now })
+          .where(eq(planLibrary.id, id));
+
+        return rows;
+      });
+
+      const quantities = sortAndStripQuantities(
+        insertedRows.map((r) => {
+          const meta = validCodeMap.get(r.costCode);
+          return serializeQuantityRow(
+            r,
+            meta
+              ? {
+                  name: meta.name,
+                  classificationCode: meta.classificationCode,
+                  classificationName:
+                    COST_CODE_MAP.get(r.costCode)?.classificationName ?? meta.classificationCode,
+                  sortOrder: meta.sortOrder,
+                }
+              : undefined
+          );
+        })
+      );
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'PLAN_LIBRARY_QUANTITIES_UPDATED',
+        entityType: 'plan_library',
+        entityId: id,
+        ipAddress: request.ip,
+        afterValues: { planId: id, quantityCount: quantities.length },
+      });
+
+      return { planId: id, quantities, quantityCount: quantities.length };
     }
   );
 }

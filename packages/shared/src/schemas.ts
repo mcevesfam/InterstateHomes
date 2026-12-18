@@ -211,6 +211,45 @@ export interface PlanLibraryItemDTO {
   updatedAt: string;
 }
 
+export const planLibraryQuantityInputSchema = z.object({
+  costCode: costCodeTextSchema,
+  quantity: z.number().positive(),
+  unit: z.string().min(1).max(32).default('LS'),
+  sourceNote: z.string().max(500).nullable().optional(),
+});
+
+export const replacePlanLibraryQuantitiesSchema = z.object({
+  quantities: z.array(planLibraryQuantityInputSchema).max(200),
+});
+
+export interface PlanLibraryQuantityDTO {
+  id: string;
+  planId: string;
+  costCode: string;
+  costCodeName: string;
+  classificationCode: string;
+  classificationName: string;
+  quantity: number;
+  unit: string;
+  sourceNote: string | null;
+  updatedAt: string;
+}
+
+export const saveHomeToPlanLibrarySchema = z
+  .object({
+    mode: z.enum(['create', 'update']),
+    targetPlanId: z.string().min(1).max(120).optional(),
+    planName: z.string().min(1).max(120).optional(),
+    notes: z.string().max(2000).nullable().optional(),
+    includeQuantities: z.boolean().default(true),
+  })
+  .refine(
+    (d) => (d.mode === 'update' ? Boolean(d.targetPlanId?.trim()) : Boolean(d.planName?.trim())),
+    {
+      message: 'Provide targetPlanId when updating an existing plan, or planName when creating a new plan.',
+    }
+  );
+
 export const createHomePlanRevisionSchema = z.object({
   revisionLabel: z.string().min(1).max(60),
   fileType: homePlanRevisionFileTypeSchema,
@@ -220,6 +259,13 @@ export const createHomePlanRevisionSchema = z.object({
   storageKey: z.string().min(1).max(500),
   isRedline: z.boolean().default(false),
   notes: z.string().max(1000).optional(),
+});
+
+export const updateHomePlanRevisionSchema = z.object({
+  revisionLabel: z.string().min(1).max(60).optional(),
+  fileType: homePlanRevisionFileTypeSchema.optional(),
+  isRedline: z.boolean().optional(),
+  notes: z.string().max(1000).nullable().optional(),
 });
 
 export const updateEstimateLineSchema = z.object({

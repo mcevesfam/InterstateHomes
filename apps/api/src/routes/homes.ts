@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   COST_CODES,
@@ -8,6 +8,8 @@ import {
   canAccess,
   createHomePlanRevisionSchema,
   createHomeSchema,
+  saveHomeToPlanLibrarySchema,
+  updateHomePlanRevisionSchema,
   updateHomeSchema,
   type HomeTakeoffMetrics,
 } from '@interstate/shared';
@@ -15,7 +17,10 @@ import {
   demoStore,
   type DemoHome,
   type DemoHomePlanRevision,
+  type DemoPlanLibraryItem,
+  type DemoPlanLibraryQuantity,
 } from '../data/demo-store.js';
+import { serializeDbPlan, serializeDemoPlan } from './plan-library.js';
 import { getDb } from '../db/client.js';
 import {
   costCodes,
@@ -491,30 +496,41 @@ export async function registerHomesRoutes(app: FastifyInstance) {
             uploadedAt: new Date().toISOString(),
           });
         }
+        const demoPlanQtyMap = new Map(
+          resolvedPlanLibraryId
+            ? demoStore.planLibraryQuantities
+                .filter((q) => q.planId === resolvedPlanLibraryId)
+                .map((q) => [q.costCode, q])
+            : []
+        );
+
         demoStore.estimates.set(id, {
           id: `est-${id}`,
           homeId: id,
           versionNumber: 1,
           status: 'draft',
-          lines: COST_CODES.map((cc) => ({
-            costCode: cc.code,
-            costCodeName: cc.name,
-            classificationCode: cc.classificationCode,
-            classificationName: cc.classificationName,
-            quantity: cc.isEstimateable ? 1 : 0,
-            unit: 'LS',
-            quantitySource: 'manual',
-            pricingSource: cc.pricingSources[0] ?? 'none',
-            selectedSubId: null,
-            selectedSubName: null,
-            unitPriceCents: 0,
-            extendedCents: 0,
-            isAllowanceOrFixed:
-              cc.pricingSources[0] === 'fixed' || cc.pricingSources[0] === 'allowance',
-            showOnHomeownerPdf: !cc.isInternalOnly,
-            notes: '',
-            competingSubQuotes: [],
-          })),
+          lines: COST_CODES.map((cc) => {
+            const planQty = demoPlanQtyMap.get(cc.code);
+            return {
+              costCode: cc.code,
+              costCodeName: cc.name,
+              classificationCode: cc.classificationCode,
+              classificationName: cc.classificationName,
+              quantity: planQty ? planQty.quantity : cc.isEstimateable ? 1 : 0,
+              unit: planQty ? planQty.unit : 'LS',
+              quantitySource: planQty ? 'plan_library' : 'manual',
+              pricingSource: cc.pricingSources[0] ?? 'none',
+              selectedSubId: null,
+              selectedSubName: null,
+              unitPriceCents: 0,
+              extendedCents: 0,
+              isAllowanceOrFixed:
+                cc.pricingSources[0] === 'fixed' || cc.pricingSources[0] === 'allowance',
+              showOnHomeownerPdf: !cc.isInternalOnly,
+              notes: '',
+              competingSubQuotes: [],
+            };
+          }),
         });
 
         await writeAuditLog({
@@ -1162,6 +1178,516 @@ export async function registerHomesRoutes(app: FastifyInstance) {
         contentType: rev.contentType,
         expiresIn,
       };
+    }
+  );
+
+  app.patch(
+    '/api/homes/:id/revisions/:revId',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: { tags: ['Homes & Plans'], summary: 'Edit metadata on an existing home plan or redline revision' },
+    },
+    async (request, reply) => {
+      const { id, revId } = request.params as { id: string; revId: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      const parsed = updateHomePlanRevisionSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const d = parsed.data;
+
+      if (d.revisionLabel !== undefined && d.revisionLabel.trim().length === 0) {
+        return reply.status(400).send({
+          error: 'ValidationError',
+          message: 'revisionLabel cannot be empty.',
+        });
+      }
+
+      if (access.mode === 'demo') {
+        const rev = demoStore.homePlanRevisions.find((r) => r.id === revId && r.homeId === id);
+        if (!rev) {
+          return reply.status(404).send({ error: 'RevisionNotFound' });
+        }
+
+        const beforeValues = {
+          revisionLabel: rev.revisionLabel,
+          fileType: rev.fileType,
+          isRedline: rev.isRedline,
+          notes: rev.notes,
+        };
+
+        if (d.revisionLabel !== undefined) rev.revisionLabel = d.revisionLabel.trim();
+        if (d.fileType !== undefined) rev.fileType = d.fileType;
+        if (d.isRedline !== undefined) rev.isRedline = d.isRedline;
+        if (d.notes !== undefined) rev.notes = normalizeOptionalText(d.notes) ?? null;
+
+        const latestRev = [...demoStore.homePlanRevisions]
+          .filter((r) => r.homeId === id)
+          .sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt))[0];
+        if (latestRev?.id === rev.id) {
+          access.home.planRevision = rev.revisionLabel;
+        }
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'HOME_PLAN_REVISION_UPDATED',
+          entityType: 'home_plan_revision',
+          entityId: rev.id,
+          homeId: id,
+          ipAddress: request.ip,
+          beforeValues,
+          afterValues: {
+            homeCode: access.home.homeCode,
+            revId: rev.id,
+            revisionLabel: rev.revisionLabel,
+            fileType: rev.fileType,
+            isRedline: rev.isRedline,
+            notes: rev.notes,
+          },
+        });
+
+        return { revision: serializeRevision(rev) };
+      }
+
+      if (!isValidUuid(revId)) {
+        return reply.status(404).send({ error: 'RevisionNotFound' });
+      }
+      const db = getDb();
+      const [existing] = await db
+        .select()
+        .from(homePlanRevisions)
+        .where(and(eq(homePlanRevisions.id, revId), eq(homePlanRevisions.homeId, id)))
+        .limit(1);
+      if (!existing) {
+        return reply.status(404).send({ error: 'RevisionNotFound' });
+      }
+
+      const updates: Partial<typeof homePlanRevisions.$inferInsert> = {};
+      if (d.revisionLabel !== undefined) updates.revisionLabel = d.revisionLabel.trim();
+      if (d.fileType !== undefined) updates.fileType = d.fileType;
+      if (d.isRedline !== undefined) updates.isRedline = d.isRedline;
+      if (d.notes !== undefined) updates.notes = normalizeOptionalText(d.notes) ?? null;
+
+      const updated =
+        Object.keys(updates).length > 0
+          ? (
+              await db
+                .update(homePlanRevisions)
+                .set(updates)
+                .where(and(eq(homePlanRevisions.id, revId), eq(homePlanRevisions.homeId, id)))
+                .returning()
+            )[0]!
+          : existing;
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'HOME_PLAN_REVISION_UPDATED',
+        entityType: 'home_plan_revision',
+        entityId: updated.id,
+        homeId: id,
+        ipAddress: request.ip,
+        beforeValues: {
+          revisionLabel: existing.revisionLabel,
+          fileType: existing.fileType,
+          isRedline: existing.isRedline,
+          notes: existing.notes,
+        },
+        afterValues: {
+          homeCode: access.home.homeCode,
+          revId: updated.id,
+          revisionLabel: updated.revisionLabel,
+          fileType: updated.fileType,
+          isRedline: updated.isRedline,
+          notes: updated.notes,
+        },
+      });
+
+      return { revision: serializeRevision(updated) };
+    }
+  );
+
+  app.post(
+    '/api/homes/:id/save-to-plan-library',
+    {
+      preHandler: [requirePermission('plans:intake')],
+      schema: {
+        tags: ['Homes & Plans', 'Plan Library'],
+        summary: 'Save or update a Standard Plan Library entry from a home (specs + takeoff quantities/units only)',
+      },
+    },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const access = await verifyHomeAccess(id, request.actor);
+      if (!access.ok) {
+        return reply.status(access.status).send({ error: access.error });
+      }
+
+      const parsed = saveHomeToPlanLibrarySchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: 'ValidationError', details: parsed.error.flatten() });
+      }
+      const d = parsed.data;
+
+      if (access.mode === 'demo') {
+        const home = access.home as DemoHome & { plateHeightFt?: number };
+        const estimate = demoStore.estimates.get(id);
+        const capturedLines = d.includeQuantities
+          ? (estimate?.lines ?? [])
+              .filter((l) => l.quantity > 0)
+              .map((l) => ({
+                costCode: l.costCode,
+                quantity: l.quantity,
+                unit: l.unit,
+                sourceNote: `Captured from ${home.homeCode}`,
+              }))
+          : [];
+
+        const now = new Date().toISOString();
+        let savedPlan: DemoPlanLibraryItem;
+
+        if (d.mode === 'update') {
+          const targetId = d.targetPlanId!.trim();
+          const existing = demoStore.planLibrary.find((p) => p.id === targetId && p.active);
+          if (!existing) {
+            return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+          }
+
+          existing.modelName = home.modelName ?? null;
+          existing.defaultElevation = home.elevation;
+          existing.defaultGarageHanding = home.garageHanding;
+          existing.baseFinishedSqFt = home.finishedSqFt;
+          existing.baseGarageSqFt = home.garageSqFt;
+          existing.porchSqFt = home.porchSqFt ?? null;
+          existing.rearPorchSqFt = home.rearPorchSqFt ?? null;
+          existing.bedrooms = home.bedrooms;
+          existing.baths = home.baths;
+          existing.stories = home.stories;
+          existing.plateHeightFt = home.plateHeightFt ?? existing.plateHeightFt ?? 9;
+          existing.roofPitch = home.roofPitch;
+          existing.exteriorFinishMix = home.exteriorFinishMix;
+          existing.defaultTakeoffMetrics = home.takeoffMetrics ?? null;
+          if (d.notes !== undefined) {
+            existing.notes = normalizeOptionalText(d.notes) ?? null;
+          }
+          existing.updatedAt = now;
+
+          if (d.includeQuantities) {
+            for (let i = demoStore.planLibraryQuantities.length - 1; i >= 0; i--) {
+              if (demoStore.planLibraryQuantities[i]!.planId === targetId) {
+                demoStore.planLibraryQuantities.splice(i, 1);
+              }
+            }
+            const nextQtys: DemoPlanLibraryQuantity[] = capturedLines.map((line) => ({
+              id: `plq-${crypto.randomUUID()}`,
+              planId: targetId,
+              costCode: line.costCode,
+              quantity: line.quantity,
+              unit: line.unit,
+              sourceNote: line.sourceNote,
+              updatedAt: now,
+            }));
+            demoStore.planLibraryQuantities.push(...nextQtys);
+          }
+
+          home.planLibraryId = existing.id;
+          savedPlan = existing;
+        } else {
+          const planName = d.planName!.trim();
+          if (!planName) {
+            return reply.status(400).send({ error: 'ValidationError', message: 'planName is required.' });
+          }
+          const dup = demoStore.planLibrary.some(
+            (p) => p.active && p.planName.trim().toLowerCase() === planName.toLowerCase()
+          );
+          if (dup) {
+            return reply.status(409).send({
+              error: 'DuplicatePlanName',
+              message: `A plan named "${planName}" already exists in the Plan Library.`,
+            });
+          }
+
+          const created: DemoPlanLibraryItem = {
+            id: `plan-${crypto.randomUUID()}`,
+            planName,
+            modelName: home.modelName ?? null,
+            defaultElevation: home.elevation,
+            defaultGarageHanding: home.garageHanding,
+            baseFinishedSqFt: home.finishedSqFt,
+            baseGarageSqFt: home.garageSqFt,
+            porchSqFt: home.porchSqFt ?? null,
+            rearPorchSqFt: home.rearPorchSqFt ?? null,
+            bedrooms: home.bedrooms,
+            baths: home.baths,
+            stories: home.stories,
+            plateHeightFt: home.plateHeightFt ?? 9,
+            roofPitch: home.roofPitch,
+            exteriorFinishMix: home.exteriorFinishMix,
+            defaultTakeoffMetrics: home.takeoffMetrics ?? null,
+            masterPlanFileName: null,
+            masterPlanStorageKey: null,
+            masterPlanContentType: null,
+            masterPlanFileSizeBytes: null,
+            notes: d.notes !== undefined ? (normalizeOptionalText(d.notes) ?? null) : null,
+            active: true,
+            createdAt: now,
+            updatedAt: now,
+          };
+          demoStore.planLibrary.push(created);
+
+          if (d.includeQuantities && capturedLines.length > 0) {
+            demoStore.planLibraryQuantities.push(
+              ...capturedLines.map((line) => ({
+                id: `plq-${crypto.randomUUID()}`,
+                planId: created.id,
+                costCode: line.costCode,
+                quantity: line.quantity,
+                unit: line.unit,
+                sourceNote: line.sourceNote,
+                updatedAt: now,
+              }))
+            );
+          }
+
+          home.planLibraryId = created.id;
+          savedPlan = created;
+        }
+
+        const quantitiesSavedCount = d.includeQuantities ? capturedLines.length : 0;
+        const totalPlanQtyCount = demoStore.planLibraryQuantities.filter(
+          (q) => q.planId === savedPlan.id
+        ).length;
+
+        await writeAuditLog({
+          actorUserId: request.actor.userId,
+          actorEmail: request.actor.email,
+          action: 'PLAN_LIBRARY_SAVED_FROM_HOME',
+          entityType: 'plan_library',
+          entityId: savedPlan.id,
+          homeId: id,
+          ipAddress: request.ip,
+          afterValues: {
+            homeCode: home.homeCode,
+            planId: savedPlan.id,
+            mode: d.mode,
+            quantitiesSavedCount,
+          },
+        });
+
+        return reply.status(d.mode === 'create' ? 201 : 200).send({
+          plan: serializeDemoPlan(savedPlan, totalPlanQtyCount),
+          quantitiesSavedCount,
+          homePlanLibraryId: savedPlan.id,
+        });
+      }
+
+      // Postgres mode
+      const db = getDb();
+      const home = access.home;
+
+      const [latestEst] = await db
+        .select({ id: estimates.id })
+        .from(estimates)
+        .where(eq(estimates.homeId, id))
+        .orderBy(desc(estimates.versionNumber))
+        .limit(1);
+
+      const estLines =
+        d.includeQuantities && latestEst
+          ? await db
+              .select({
+                costCode: estimateLines.costCode,
+                quantity: estimateLines.quantity,
+                unit: estimateLines.unit,
+              })
+              .from(estimateLines)
+              .where(eq(estimateLines.estimateId, latestEst.id))
+          : [];
+
+      const capturedLines = d.includeQuantities
+        ? estLines
+            .filter((l) => Number(l.quantity) > 0)
+            .map((l) => ({
+              costCode: l.costCode,
+              quantity: String(Number(l.quantity)),
+              unit: l.unit,
+              sourceNote: `Captured from ${home.homeCode}`,
+            }))
+        : [];
+
+      const now = new Date();
+      let savedPlanRow: typeof planLibrary.$inferSelect;
+
+      if (d.mode === 'update') {
+        const targetId = d.targetPlanId!.trim();
+        if (!isValidUuid(targetId)) {
+          return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+        }
+        const [existing] = await db
+          .select()
+          .from(planLibrary)
+          .where(and(eq(planLibrary.id, targetId), eq(planLibrary.active, true)))
+          .limit(1);
+        if (!existing) {
+          return reply.status(404).send({ error: 'PlanLibraryNotFound' });
+        }
+
+        savedPlanRow = await db.transaction(async (tx) => {
+          const [updatedPlan] = await tx
+            .update(planLibrary)
+            .set({
+              modelName: home.modelName ?? null,
+              defaultElevation: home.elevation,
+              defaultGarageHanding: home.garageHanding,
+              baseFinishedSqFt: home.finishedSqFt,
+              baseGarageSqFt: home.garageSqFt,
+              porchSqFt: home.porchSqFt ?? null,
+              rearPorchSqFt: home.rearPorchSqFt ?? null,
+              bedrooms: home.bedrooms,
+              baths: home.baths,
+              stories: home.stories,
+              plateHeightFt: home.plateHeightFt,
+              roofPitch: home.roofPitch,
+              exteriorFinishMix: home.exteriorFinishMix,
+              defaultTakeoffMetricsJson: home.takeoffMetricsJson ?? null,
+              notes: d.notes !== undefined ? (normalizeOptionalText(d.notes) ?? null) : existing.notes,
+              updatedAt: now,
+            })
+            .where(eq(planLibrary.id, targetId))
+            .returning();
+
+          if (d.includeQuantities) {
+            await tx.delete(planLibraryQuantities).where(eq(planLibraryQuantities.planId, targetId));
+            if (capturedLines.length > 0) {
+              await tx.insert(planLibraryQuantities).values(
+                capturedLines.map((line) => ({
+                  planId: targetId,
+                  costCode: line.costCode,
+                  quantity: line.quantity,
+                  unit: line.unit,
+                  sourceNote: line.sourceNote,
+                  updatedAt: now,
+                }))
+              );
+            }
+          }
+
+          await tx
+            .update(homes)
+            .set({ planId: targetId, updatedAt: now })
+            .where(eq(homes.id, id));
+
+          return updatedPlan!;
+        });
+      } else {
+        const planName = d.planName!.trim();
+        if (!planName) {
+          return reply.status(400).send({ error: 'ValidationError', message: 'planName is required.' });
+        }
+
+        const [existingDup] = await db
+          .select({ id: planLibrary.id })
+          .from(planLibrary)
+          .where(sql`lower(trim(${planLibrary.planName})) = lower(${planName})`)
+          .limit(1);
+        if (existingDup) {
+          return reply.status(409).send({
+            error: 'DuplicatePlanName',
+            message: `A plan named "${planName}" already exists in the Plan Library.`,
+          });
+        }
+
+        try {
+          savedPlanRow = await db.transaction(async (tx) => {
+            const [createdPlan] = await tx
+              .insert(planLibrary)
+              .values({
+                planName,
+                modelName: home.modelName ?? null,
+                defaultElevation: home.elevation,
+                defaultGarageHanding: home.garageHanding,
+                baseFinishedSqFt: home.finishedSqFt,
+                baseGarageSqFt: home.garageSqFt,
+                porchSqFt: home.porchSqFt ?? null,
+                rearPorchSqFt: home.rearPorchSqFt ?? null,
+                bedrooms: home.bedrooms,
+                baths: home.baths,
+                stories: home.stories,
+                plateHeightFt: home.plateHeightFt,
+                roofPitch: home.roofPitch,
+                exteriorFinishMix: home.exteriorFinishMix,
+                defaultTakeoffMetricsJson: home.takeoffMetricsJson ?? null,
+                notes: d.notes !== undefined ? (normalizeOptionalText(d.notes) ?? null) : null,
+                active: true,
+                createdAt: now,
+                updatedAt: now,
+              })
+              .returning();
+
+            if (d.includeQuantities && capturedLines.length > 0) {
+              await tx.insert(planLibraryQuantities).values(
+                capturedLines.map((line) => ({
+                  planId: createdPlan!.id,
+                  costCode: line.costCode,
+                  quantity: line.quantity,
+                  unit: line.unit,
+                  sourceNote: line.sourceNote,
+                  updatedAt: now,
+                }))
+              );
+            }
+
+            await tx
+              .update(homes)
+              .set({ planId: createdPlan!.id, updatedAt: now })
+              .where(eq(homes.id, id));
+
+            return createdPlan!;
+          });
+        } catch (err) {
+          if ((err as { code?: string })?.code === '23505') {
+            return reply.status(409).send({
+              error: 'DuplicatePlanName',
+              message: `A plan named "${planName}" already exists in the Plan Library.`,
+            });
+          }
+          throw err;
+        }
+      }
+
+      const [qtyCountRow] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(planLibraryQuantities)
+        .where(eq(planLibraryQuantities.planId, savedPlanRow.id));
+
+      const quantitiesSavedCount = d.includeQuantities ? capturedLines.length : 0;
+
+      await writeAuditLog({
+        actorUserId: request.actor.userId,
+        actorEmail: request.actor.email,
+        action: 'PLAN_LIBRARY_SAVED_FROM_HOME',
+        entityType: 'plan_library',
+        entityId: savedPlanRow.id,
+        homeId: id,
+        ipAddress: request.ip,
+        afterValues: {
+          homeCode: home.homeCode,
+          planId: savedPlanRow.id,
+          mode: d.mode,
+          quantitiesSavedCount,
+        },
+      });
+
+      return reply.status(d.mode === 'create' ? 201 : 200).send({
+        plan: serializeDbPlan(savedPlanRow, Number(qtyCountRow?.count ?? 0)),
+        quantitiesSavedCount,
+        homePlanLibraryId: savedPlanRow.id,
+      });
     }
   );
 }
